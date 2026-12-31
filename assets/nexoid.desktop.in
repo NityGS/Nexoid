@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Nexoid
+GenericName=Void Linux & KDE Toolkit
+GenericName[es]=Herramienta multi uso para Void Linux
+Comment=Multi-purpose tool for Void Linux with KDE Plasma
+Comment[es]=Herramienta multi uso para Void Linux con KDE Plasma
+Exec=sh -c "unset XDG_ACTIVATION_TOKEN DESKTOP_STARTUP_ID; @CMAKE_INSTALL_FULL_BINDIR@/nexoid </dev/null >/dev/null 2>&1 &"
+Icon=nexoid
+Terminal=false
+Categories=Utility;Qt;KDE;
+Keywords=apps;manager;uninstall;reset;clean;maintenance;diagnostics;initramfs;runit;services;config;cache;flatpak;xbps;appimage;kde;plasma;void;toolkit;
+StartupNotify=false

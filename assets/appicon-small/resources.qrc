@@ -1,0 +1,12 @@
+<RCC>
+    <qresource prefix="/appicon">
+        <file>16.png</file>
+        <file>20.png</file>
+        <file>22.png</file>
+        <file>24.png</file>
+        <file>32.png</file>
+        <file>48.png</file>
+        <file>64.png</file>
+        <file>128.png</file>
+    </qresource>
+</RCC>

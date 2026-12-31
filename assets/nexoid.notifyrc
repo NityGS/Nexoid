@@ -1,0 +1,9 @@
+[Global]
+IconName=nexoid-brand
+Name=Nexoid
+Comment=Multi-purpose tool for Void Linux with KDE Plasma
+
+[Event/nexoidFinished]
+Name=Operation Finished
+Comment=An application, package, AppImage, cleanup, or system maintenance operation has completed
+Action=Popup

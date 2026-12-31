@@ -1,0 +1,188 @@
+<p align="center">
+  <img src="assets/icons/hicolor/256x256/apps/nexoid.png" alt="Nexoid logo" width="104" />
+</p>
+
+<h1 align="center">Nexoid</h1>
+
+<p align="center">
+  <a href="https://github.com/NityGS/Nexoid/actions/workflows/ci-and-release.yml">
+    <img src="https://github.com/NityGS/Nexoid/actions/workflows/ci-and-release.yml/badge.svg" alt="Build, Test &amp; Release" />
+  </a>
+  <a href="https://github.com/NityGS/Nexoid/releases/latest">
+    <img src="https://img.shields.io/github/v/release/NityGS/Nexoid?color=f0a500&amp;label=release" alt="Latest Release" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-GPLv3-3daee9" alt="License: GPLv3" />
+  </a>
+</p>
+
+<p align="center">
+  <strong>Multi-purpose tool for Void Linux with KDE Plasma.</strong><br />
+  Built natively with <strong>Qt 6</strong> and <strong>KDE Frameworks 6 (Breeze)</strong> to inspect and clean apps,
+  manage <strong>XBPS</strong> packages, isolated <strong>AppImages</strong>, and <strong>runit</strong> services,
+  remove orphan leftovers, and run full <strong>Void Linux + KDE</strong> system maintenance from one place.
+</p>
+
+---
+
+## At a Glance
+
+| Workspace | Shortcut | What it does |
+| :--- | :---: | :--- |
+| **Visible Apps** | `Alt+1` | Inspect installed apps (XBPS, Flatpak, local, AppImage), live-parse configs, back up, reset, or uninstall cleanly |
+| **XBPS Manager** | `Alt+2` | Browse host repos, resolve dependencies, run 3-phase `libzstd` security audits, detect reverse-dep conflicts, and track Nexoid installs |
+| **AppImage Manager** | `Alt+3` | Install and atomically update `.AppImage` apps into isolated `/nexoidappimg/<app>/` folders with KDE categories and bilingual metadata |
+| **Orphan Leftovers** | `Alt+4` | Scan `$HOME` for orphaned XDG/Flatpak/KDE `kxmlgui` leftovers, broken launchers/autostarts, and dangling symlinks |
+| **Maintenance** | `Alt+5` | Run Void Linux + KDE audits, safe/deep cleanups (with `socklog` rotation & post-cleanup re-scan), Quick Updates, and backup/restorable exclusions |
+| **Services** | `Alt+6` | Manage Void Linux `runit` services in `/etc/sv` & `/var/service`, view live `/proc` or `sv` telemetry, detect conflicts, and inspect/save service logs |
+| **Session Log** | `Alt+7` | Review, filter, copy, and export a structured chronological log of every Nexoid action |
+
+---
+
+## Features
+
+### Visible Apps
+
+- **Multi-origin discovery:** Lists KDE launcher applications across **XBPS**, **Flatpak**, **local builds**, and **Nexoid-installed AppImages**, with optional **Terminal** app visibility in Settings and protected system-app visibility guarded in Danger Zone.
+- **Live config & storage inspector:** Resolves per-app `config`, `cache`, `state`, `data`, and Flatpak override locations using curated bilingual safety rules (`assets/rules/rules.json`), heuristic discovery, and live content parsing (INI/rc/conf, JSON/JSONC, TOML, XML, and Flatpak overrides with automatic secret redaction).
+- **Process awareness:** Detects running processes across `/proc`, Flatpak sandboxes, and active AppImages (`APPIMAGE=`), showing a live **Running** banner with one-click graceful close.
+- **Safe resets, backups & uninstalls:** Features a collapsible **Details** panel, fast native POSIX `fstatat` size scanning with priority sizing for the active app, unified `B / KB / MB / GB / TB` formatting (Maintenance reports binary `KiB / MiB / GiB / TiB`) with exact numeric **Size** sorting, a quick **Update AppImage…** shortcut, resets to Trash or permanently (with optional `.tar.zst` backups in `~/Documents/AppBackups/`), symlink-escape protection, and full uninstalls with user-trace cleanup.
+
+### XBPS Manager
+
+- **Full host-repo browser:** Queries every XBPS repository configured on your system (`xbps-query -L`) with dedicated **Available** and **Installed** sub-tabs, multi-select checkboxes, live asynchronous dependency previews (`xbps-install -n` / `xbps-remove -R -n`), repository filtering, default-browser homepage launching, and optional hiding of `-devel`, `-dbg`, `-32bit`, `-doc`, and `lib*` packages.
+- **3-Phase Pre-Install Security Verification** *(enabled by default)*:
+  1. Downloads packages only (`xbps-install -Dy`) and verifies RSA signatures and SHA-256 checksums before unpacking anything.
+  2. Streams and audits every `.xbps` archive natively in memory via `libzstd` (`./INSTALL`, `./REMOVE`, runit/cron/trigger scripts, tar headers, and POSIX modes).
+  3. Automatically blocks critical threats (`rm --no-preserve-root`, root wipes, raw disk overwrites, `sudoers` `NOPASSWD` backdoors, `/etc/passwd`/`shadow` tampering, `/etc/ld.so.preload` hijacks, `curl | sh`, reverse shells, `..` path traversal, and world-writable system binaries).
+- **Reverse-dependency conflict detection:** Batch-inspects installed `run_depends` and `provides` metadata to flag packages required by other installed software (`Dependency conflict` status, searchable, dependents tooltip, and `Required by:` Details pill).
+- **Nexoid install history & clean removal:** Tracks packages installed through Nexoid (`~/.local/share/nexoid/xbps-installed.json`) with amber `Installed (Nexoid)` status, install-date tooltips, and an **Installed via Nexoid** filter; clean removal supports unused dependencies (`-R`), verified unused user configs/caches, and strictly empty unowned directories.
+
+### AppImage Manager
+
+- **Isolated `/nexoidappimg/<app>/` storage:** Installs `.AppImage` files via file picker or drag-and-drop into dedicated per-app directories (one-time `sudo` setup of `/nexoidappimg` owned by your user so all future installs, updates, and app writes need no `sudo`).
+- **Per-app XDG isolation & KDE launchers:** Creates isolated `config/`, `data/`, `cache/`, and `state/` subdirectories exported via `launch.sh` (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`), plus Plasma launcher entries (`~/.local/share/applications/nexoid-appimage-<slug>.desktop`).
+- **Metadata & atomic updates:** Validates ELF/AppImage signatures, extracts embedded `.desktop` metadata and icons (no `unsquashfs` required; custom icons supported), and provides **Launch**, **Open Folder**, **Uninstall** (keep or remove isolated data), and atomic **Update AppImage…** replacement with rollback protection that preserves isolated data, categories, and per-app preferences across consecutive updates.
+- **Official 12-category KDE Plasma picker:** Removable tag chips (`[ Icon Label × ]`) paired with a collapsible checklist matching `/etc/xdg/menus/plasma-applications.menu`.
+- **Automatic bilingual EN ↔ ES descriptions & source cleanup:** Auto-detects English or Spanish descriptions and populates both `Comment=` and `Comment[es]=` via the public MyMemory API (toggleable in **Settings → AppImages**), and deletes the original downloaded `.AppImage` after install/update by default (lockable in Settings).
+
+### Orphan Leftovers
+
+- **Deep Void Linux + KDE Plasma 6 scanner:** Scans `$HOME` for orphaned XDG configs/caches/state/data, uninstalled Flatpak sandboxes and per-app overrides, orphaned KDE `kxmlgui5`/`kxmlgui6` UI layout folders, uninstalled KDE `UserFeedback.org.kde.*` files, **broken user `.desktop` launchers & autostart entries** (supporting Wayland `sh -c` wrappers, `env`, `TryExec=`, and uninstalled `flatpak run` targets while respecting `Hidden=true` autostart masks), and **dangling XDG symlinks**.
+- **High accuracy & low false positives:** Uses an `O(1)` pre-indexed software matcher across PATH executables, XBPS packages (including `-devel`/`-libs`/`-shell`/`-qt6` suffixes), Flatpak reverse-DNS IDs and runtimes, live `/proc` user processes, and curated `rules.json` metadata.
+- Distinguishes safe leftovers from browser integration stubs, displays a dynamic-color status title pill (green clean / amber leftovers found), collapsible **Details**, exact numeric **Size** sorting, direct inspection in Dolphin or your default text editor, and safe bulk cleanup (Trash or permanent, with optional `.tar.zst` backup).
+
+### Maintenance
+
+- **Native Void Linux + KDE engine:** Pure C++ maintenance suite that adapts dynamically to any Void Linux + KDE Plasma machine (Intel, AMD, NVIDIA, hybrid Optimus, desktops, laptops, and VMs) with zero external shell scripts required.
+- **Instant System summary card:** Zero-subprocess overview displaying Host, Kernel, Session, CPU, GPU, live Memory, Root filesystem, XBPS package & `runit` service counts, and Uptime.
+- **Six focused modes** *(option flags auto-reset on mode switch to prevent accidental operations)*:
+  - **Check:** Read-only audit covering running-kernel initramfs presence, reboot-recommended newer kernels, CPU microcode (`intel-ucode` / `linux-firmware-amd`), `runit` services & broken `/var/service` symlinks, conflicting network managers (`NetworkManager` vs `dhcpcd`/`wpa_supplicant`/`wicd`/`connmand`), `socklog`/`nanoklogd` & conflicting syslogs, firewall & `chrony`, DKMS/GPU/PipeWire vs PulseAudio/`pipewire-media-session` & portals health, storage/Btrfs/`/boot`/read-only mounts & optional SMART (`smartctl -H`), UTF-8 locale & `XDG_RUNTIME_DIR`, `xbps-pkgdb -a`, unconfigured/held XBPS packages, pending `/etc/*.new-*` merges, `xcheckrestart` stale libraries, Flatpak health, and smart `dmesg` + `socklog` log analysis.
+  - **Clean:** Safe cleanup of XBPS caches/orphans, pending `xbps-reconfigure -a`, old kernels (`vkpurge`), rotated `socklog` archives, unused Flatpak runtimes, user caches, Trash, and optional **Deep clean** (active `socklog` `current` rotation via `sv alarm`, shader caches, shell histories, `fstrim`, plus automatic post-rotation `socklog` verification).
+  - **Full maintenance:** Runs the complete audit followed by safe/deep cleanup, and **automatically re-scans and replaces** any section changed by cleanup (`socklog` rotation, `vkpurge`, XBPS reconfigure/orphans, Flatpak runtimes, or storage) so resolved issues leave a clean final report and exported log.
+  - **System logs & GPU / Drivers:** Dedicated deduplicated log analysis (`dmesg` + `socklog`) and DKMS/DRM/NVIDIA/audio/portal diagnostics.
+  - **Quick update:** Streams live XBPS (`-Suy`) and Flatpak (system + user) upgrades, runs Nexoid's built-in KDE Plasma 6 refresh, checks stale libraries via `xcheckrestart`, and opens a **dynamic multi-kernel selector** (discovered from `/lib/modules`, `/boot/vmlinuz-*`, and `xbps-query -l`) to regenerate initramfs (`xbps-reconfigure -f` or `dracut`) and update GRUB.
+- **Dynamic status pills, Collapsible Results, Dedicated Logs & Backup/Restorable Exclusions DB:**
+  - **Results:** Color-coded collapsible tree with mouse multi-select (`Ctrl+Click`, `Shift+Click`, drag), whole-section/group merged exclusions into a single rule & collapsed `[EXCL]` entry, severity-badged (`CRITICAL` / `WARNING`) single-field exclusion modal, and **instant live Results restoration** when removing, toggling, or resetting rules — no re-scan needed.
+  - **Logs:** Dedicated chronological Maintenance log sub-tab with search, level filter, line-wrap toggle (off by default), Copy, Export, and Clear.
+  - **Exclusions:** Backed by `~/.local/share/nexoid/maintenance-db.json` (9 locked universal Void + KDE built-in rules highlighted in red plus green removable manual rules) with full-width collapsible inline content inspection and one-click JSON **Backup…** and **Restore…** (replace or merge with regex/schema validation).
+
+### Services (`runit`)
+
+- **Zero-sudo live inspection:** Discovers every service definition in `/etc/sv` and active symlink in `/var/service`, reads live `runsv` + daemon PID, uptime, and memory directly from `/proc` (plus optional full `sv status` refresh), and batch-resolves owning XBPS packages (`xbps-query -o`).
+- **Void Linux + KDE Plasma safety & conflict detection:** Automatically detects conflicting network managers (`NetworkManager` vs `dhcpcd`/`wpa_supplicant`/`wicd`/`connmand`), multiple syslog daemons, missing `nanoklogd` alongside `socklog-unix`, broken `/var/service` symlinks, and protects critical core services (`dbus`, `udevd`, active display manager, and last active `agetty` TTY) with a blue lock pill — unlockable only via **Settings → Danger Zone** (switching to a red `Unprotected core` warning badge).
+- **Direct service actions & dynamic Service Logs:** Provides **Start**, **Restart**, **Stop**, **Enable**, **Disable**, plus **Open service folder**, **Reload (HUP)**, **Set Manual Start (`down`)**, and **Remove Broken Symlink** in the collapsible **Overview** panel, alongside a dynamically sized **Service Logs** viewer (`svlogd`/`socklog`) with live search and **Save Log…**.
+
+### Session Activity Log
+
+- Records every session action (scans, backups, resets, uninstalls, AppImage installs/updates, orphan cleanups, `runit` service actions, XBPS security audits, KDE refreshes, and update checks) in column-aligned, color-coded timestamped rows.
+- Includes a dynamic severity title pill, dynamic `info` / `ok` / `warn` / `err` pills (only shown when non-zero), live search, severity and subsystem filters (`System`, `Apps`, `Orphans`, `XBPS`, `AppImage`, `Services`, `KDE Plasma`, `Updater`), bounded memory retention, line-wrap toggle (off by default with horizontal scroll), and **Export Log…**, **Copy** (`Ctrl+Shift+C`), and **Clear** actions.
+
+---
+
+## KDE Plasma 6 Integration, Notifications & Audio
+
+- **Built-in KDE Plasma 6 Refresh:** Detects when XBPS package installs or removals affect `.desktop` launchers (and runs optionally in Maintenance Quick Update) to clear icon caches, rebuild `kbuildsycoca6 --noincremental`, and cleanly reload `kded6` and `plasmashell` detached from `$HOME` with a scrubbed environment.
+- **In-App Updater:** Checks **GitHub Releases** automatically on startup (configurable in Settings), displays a 5-second auto-dismissing update banner, renders bilingual Markdown release notes (`English`/`Spanish`), and performs both SHA-256 verified atomic **AppImage** updates and **source-build** updates (`git`, `cmake`, `ctest`, `cmake --install`) with automatic relaunch.
+- **Auto-Dismissing Plasma Notifications:** System notifications are revoked via D-Bus (`CloseNotification`) after 5.5 seconds so they clear cleanly from both desktop popups and Plasma's Notification History, alongside auto-hiding in-app banners.
+- **KDE Ocean Sound Cues:** Plays Plasma's **Ocean** sound theme (with automatic `freedesktop` filename fallbacks) using `libsndfile`-padded WAV lead-in silence (`200 ms` preloaded via `pactl` for interactive cues; `260 ms` direct streaming via `paplay` → `pw-play` → `ffplay` → `canberra-gtk-play` for the first-launch login chime) so suspended PipeWire sinks wake cleanly without clipping or drops. Can be muted in Settings.
+
+## Safety, UI & Localization
+
+- **Native Breeze & Non-KDE Support:** Fixed Breeze blue accent controls paired with Nexoid's warm gold brand badge, `12 px` interactive scrollbar hitboxes (`6 px` rounded visual thumb), pixel-exact scroll views, and automatic bundled Breeze Dark/Light fallback on non-KDE desktops.
+- **Wayland 3-Tier Icons:** Crisp premultiplied ARGB32 `xdg-toplevel-icon-v1` taskbar/titlebar icons, dedicated launcher icons, and in-app brand emblem.
+- **Fixed-Chrome Dialogs & `ConfirmDialog`:** Every modal dialog hides maximize/minimize buttons and locks geometry on KWin Wayland; confirmation dialogs (`520–1160 px`) show full unwrapped absolute paths, single-line aligned notices, and pinned footer actions.
+- **Lightweight & Responsive:** Opens immediately with fully asynchronous non-blocking background app/orphan/process analysis, concurrent `xbps-query` probes, native POSIX `fstatat` storage measurement, lazy-loaded secondary panels, off-thread audio cue decoding, stripped zero-unused-`DT_NEEDED` builds, and **15 CTest suites** verified on both Void Linux `glibc` and `musl`.
+- **Single-Instance, Localization & Danger Zone:** Duplicate launches raise the active Nexoid window/modal; live-switchable **English (US)** and **Spanish (Spain)** UI (`1,612` entries, `0` unfinished); privileged operations request `sudo` in-app without storing passwords; destructive toggles live inside a confirm-guarded **Settings → Danger Zone**.
+
+---
+
+## Installation
+
+### Download AppImage
+
+Prebuilt `x86_64` (`glibc`) AppImages are published on the [Releases](https://github.com/NityGS/Nexoid/releases) page:
+
+```sh
+chmod +x Nexoid-v1.0.0-x86_64.AppImage
+./Nexoid-v1.0.0-x86_64.AppImage
+```
+
+Verify checksum:
+
+```sh
+sha256sum -c Nexoid-v1.0.0-x86_64.AppImage.sha256
+```
+
+> **Void Linux `musl` users:** The prebuilt AppImage targets `glibc` and will not run directly on `musl`. Nexoid is fully `musl`-compatible — build it from source below.
+
+### Build from Source
+
+**Requirements**
+
+- **OS:** Void Linux (`glibc` or `musl`)
+- **Desktop:** KDE Plasma 6 (Wayland or X11)
+- **Runtime tools:** `xbps-install`, `xbps-query`, `xbps-remove`, `sudo`
+- **Optional helpers:** `flatpak`, `fuse` / `fuse3` (for running AppImages), `kbuildsycoca6`, `kquitapp6`, `update-desktop-database`, `ocean-sound-theme`, `pactl` / `paplay` (`pulseaudio-utils`) or `pw-play` (`pipewire`), `dracut`, `vkpurge`, `dkms`, `xtools` (`xcheckrestart`), `smartmontools` (`smartctl`), and `git` + `cmake` + `ctest` for in-app source updates
+
+**Build dependencies (Void Linux)**
+
+```sh
+sudo xbps-install -S base-devel cmake ninja extra-cmake-modules \
+    qt6-base-devel qt6-tools-devel \
+    kf6-kwidgetsaddons-devel kf6-kcoreaddons-devel \
+    kf6-kcolorscheme-devel kf6-knotifications-devel \
+    kf6-kconfig-devel libzstd-devel
+```
+
+**Configure, build, test, and install**
+
+```sh
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+sudo cmake --install build --prefix /usr/local
+```
+
+> Any install prefix is supported (for example `--prefix /usr`). `nexoid.desktop` is configured automatically with the chosen `bindir`.
+
+### Build AppImage Yourself
+
+```sh
+./packaging/build-appimage.sh
+```
+
+---
+
+## Safety Notes
+
+- Privileged XBPS, `runit` Services, Maintenance, and `/nexoidappimg` operations request your `sudo` password inside Nexoid and never store it on disk.
+- Dangerous options (disabling confirmation dialogs, exposing protected system apps/packages, disabling pre-install XBPS security verification, unlocking protected core `runit` services, and **Factory Reset Nexoid** to wipe all Nexoid configs, databases, caches, `/nexoidappimg` AppImages, launchers, and reset backups with typed `RESET` confirmation, native KDE refresh, and auto-close) are guarded inside **Settings → Danger Zone**.
+
+---
+
+## License & Third-Party Notices
+
+- **Nexoid** is licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE).
+- Built with **Qt 6**, **KDE Frameworks 6**, and **Zstandard (`libzstd`)**.
+- Bundles the **Sora Bold** typeface (`assets/fonts/Sora-Bold.ttf`, SIL Open Font License 1.1).

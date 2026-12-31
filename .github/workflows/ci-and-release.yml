@@ -1,0 +1,201 @@
+name: Build, Test & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Override package version (defaults to CMakeLists.txt version or tag)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-glibc-appimage:
+    name: Void Linux (glibc) — Build, Test & AppImage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          else
+            VER="$(sed -n 's/^project(Nexoid VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"
+            VER="${VER:-1.0.0}"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: $VER"
+
+      - name: Build, test, and package AppImage in Void Linux (glibc) container
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            -e VERSION="${{ steps.ver.outputs.version }}" \
+            -e OUT_DIR="/work/dist" \
+            ghcr.io/void-linux/void-glibc-full:latest \
+            sh -eu -c '
+              xbps-install -Suy xbps
+              xbps-install -Sy \
+                base-devel cmake ninja extra-cmake-modules \
+                qt6-base-devel qt6-tools-devel qt6-svg qt6-wayland \
+                kf6-kwidgetsaddons-devel kf6-kcoreaddons-devel \
+                kf6-kcolorscheme-devel kf6-knotifications-devel \
+                kf6-kconfig-devel libzstd-devel \
+                breeze breeze-icons desktop-file-utils curl file bash
+
+              ./packaging/build-appimage.sh
+
+              echo "==> Smoke-testing generated AppImage (offscreen)"
+              mkdir -p /tmp/smoke/.config
+              printf "[MainWindow]\nLanguage=en_US\nWelcomeShown=true\n" > /tmp/smoke/.config/nexoidrc
+              set +e
+              HOME=/tmp/smoke XDG_CONFIG_HOME=/tmp/smoke/.config \
+                APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=offscreen \
+                timeout 4 "/work/dist/Nexoid-v${VERSION}-x86_64.AppImage"
+              rc=$?
+              set -e
+              echo "AppImage smoke exit code: $rc"
+              if [ "$rc" -ne 124 ]; then
+                echo "ERROR: Expected AppImage to stay alive until timeout (124), got $rc"
+                exit 1
+              fi
+            '
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nexoid-v${{ steps.ver.outputs.version }}-x86_64-AppImage
+          path: |
+            dist/Nexoid-v${{ steps.ver.outputs.version }}-x86_64.AppImage
+            dist/Nexoid-v${{ steps.ver.outputs.version }}-x86_64.AppImage.sha256
+          if-no-files-found: error
+
+  build-musl:
+    name: Void Linux (musl) — Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and run CTest in Void Linux (musl) container
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" \
+            -w /work \
+            ghcr.io/void-linux/void-musl-full:latest \
+            sh -eu -c '
+              xbps-install -Suy xbps
+              xbps-install -Sy \
+                base-devel cmake ninja extra-cmake-modules \
+                qt6-base-devel qt6-tools-devel \
+                kf6-kwidgetsaddons-devel kf6-kcoreaddons-devel \
+                kf6-kcolorscheme-devel kf6-knotifications-devel \
+                kf6-kconfig-devel libzstd-devel desktop-file-utils
+
+              cmake -S /work -B /tmp/build-musl -G Ninja -DCMAKE_BUILD_TYPE=Release
+              cmake --build /tmp/build-musl --parallel
+              ctest --test-dir /tmp/build-musl --output-on-failure
+              desktop-file-validate /tmp/build-musl/nexoid.desktop
+            '
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+      - build-glibc-appimage
+      - build-musl
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve tag version
+        id: ver
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download AppImage artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Nexoid-v${{ steps.ver.outputs.version }}-x86_64-AppImage
+          path: dist
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          VER="${{ steps.ver.outputs.version }}"
+          NOTES_FILE="dist/release-notes.md"
+          if [ -f CHANGELOG.md ]; then
+            awk -v tag="$TAG" '
+              $0 ~ "^## \\[" tag "\\]" { found=1; next }
+              found && /^## \[/ { exit }
+              found { print }
+            ' CHANGELOG.md > "$NOTES_FILE"
+          fi
+          if [ -s "$NOTES_FILE" ]; then
+            {
+              echo ""
+              echo "### Running the AppImage (\`x86_64\`, glibc)"
+              echo ""
+              echo '```sh'
+              echo "chmod +x Nexoid-v${VER}-x86_64.AppImage"
+              echo "./Nexoid-v${VER}-x86_64.AppImage"
+              echo '```'
+              echo ""
+              echo "Verify checksum:"
+              echo ""
+              echo '```sh'
+              echo "sha256sum -c Nexoid-v${VER}-x86_64.AppImage.sha256"
+              echo '```'
+            } >> "$NOTES_FILE"
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          APPIMAGE="dist/Nexoid-v${{ steps.ver.outputs.version }}-x86_64.AppImage"
+          SHA256="dist/Nexoid-v${{ steps.ver.outputs.version }}-x86_64.AppImage.sha256"
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APPIMAGE" "$SHA256" --repo "${{ github.repository }}" --clobber
+            if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
+              gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file dist/release-notes.md
+            fi
+          else
+            if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
+              gh release create "$TAG" "$APPIMAGE" "$SHA256" \
+                --repo "${{ github.repository }}" \
+                --title "Nexoid $TAG" \
+                --notes-file dist/release-notes.md
+            else
+              gh release create "$TAG" "$APPIMAGE" "$SHA256" \
+                --repo "${{ github.repository }}" \
+                --title "Nexoid $TAG" \
+                --generate-notes
+            fi
+          fi

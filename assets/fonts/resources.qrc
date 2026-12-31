@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/fonts">
+        <file>Sora-Bold.ttf</file>
+    </qresource>
+</RCC>
