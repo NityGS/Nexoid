@@ -36,6 +36,7 @@ class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPlainTextEdit;
+class QProgressBar;
 class QPushButton;
 class QSplitter;
 class QStackedWidget;
@@ -46,10 +47,16 @@ class QTranslator;
 class QTreeView;
 class QTreeWidget;
 class QTreeWidgetItem;
+class QVariantAnimation;
 class MaintenancePanel;
 class RunitServicesPanel;
 class XbpsCatalogModel;
 class XbpsFilterProxyModel;
+
+namespace NexoidUi
+{
+class LoadingOverlay;
+}
 
 class MainWindow : public QMainWindow
 {
@@ -153,8 +160,13 @@ private:
 
     void rescanAll(const QString &preserveDesktopId = QString(), bool fromLiveWatcher = false);
     void stopRescanWorker();
-    void setScanStatusActive(bool active);
-    void finishScanStatus(quint64 generation);
+    void beginWindowLoading(const QString &key, const QString &subtitle);
+    void endWindowLoading(const QString &key);
+    void setXbpsCatalogLoading(bool loading);
+    void showXbpsProgress(const XbpsProgressInfo &info);
+    void finishXbpsProgress(bool success, const QString &finalText = QString());
+    void hideXbpsProgress(bool animated = true);
+    void animateXbpsProgressCard(bool show);
     void startSizeWorker();
     void stopSizeWorker();
     void rebuildAppList(const QString &preserveDesktopId = QString());
@@ -211,7 +223,12 @@ private:
                                  const QString &summary,
                                  const QStringList &riskBullets) const;
     bool confirmFactoryResetNexoidDialog(QWidget *parent,
-                                         const QVector<NexoidResetTarget> &targets) const;
+                                         const QVector<NexoidResetTarget> &targets,
+                                         const QStringList &nexoidXbpsPackages,
+                                         bool *removeXbpsPackagesOut) const;
+    bool confirmFactoryResetFinalDialog(QWidget *parent,
+                                        int targetCount,
+                                        const QStringList &xbpsPackagesToRemove) const;
     bool performFactoryResetNexoid(QWidget *parent);
     void promptAndRunKdeRefresh(const QString &contextSummary, const QStringList &desktopFiles);
     bool promptSudoPassword(const QString &appName, QString *passwordOut);
@@ -293,7 +310,6 @@ private:
     // Core services
     AppImageManager m_appImageManager;
     AppPathResolver m_resolver;
-    OrphanScanner m_orphanScanner;
     ProcessMonitor m_processMonitor;
     ResetEngine m_resetEngine;
     UninstallEngine m_uninstallEngine;
@@ -305,6 +321,10 @@ private:
     bool m_xbpsActionBusy = false;
     bool m_appImageActionBusy = false;
     bool m_xbpsCatalogLoaded = false;
+    bool m_xbpsCatalogLoading = false;
+    bool m_xbpsProgressHiding = false;
+    bool m_pendingRescanCompleteBanner = false;
+    quint64 m_xbpsProgressGeneration = 0;
 
     // Async rescan worker, size worker, XBPS catalog worker & periodic auto-refresh timer
     QThread *m_rescanThread = nullptr;
@@ -331,14 +351,15 @@ private:
     QHash<QString, NexoidInstalledRecord> m_nexoidXbpsHistory;
     QString m_xbpsCurrentHomepage;
     QTimer *m_autoRefreshTimer = nullptr;
-    QElapsedTimer m_scanStartTimer;
 
     // Main layout & header
     QLabel *m_brandSubtitleLabel = nullptr;
-    QLabel *m_scanStatusLabel = nullptr;
     QSplitter *m_splitter = nullptr;
     QTabWidget *m_tabs = nullptr;
     KMessageWidget *m_messageWidget = nullptr;
+    NexoidUi::LoadingOverlay *m_windowLoadingOverlay = nullptr;
+    QStringList m_windowLoadingOrder;
+    QHash<QString, QString> m_windowLoadingMessages;
 
     // Left panel
     QGroupBox *m_appsBox = nullptr;
@@ -454,6 +475,13 @@ private:
     QLabel *m_xbpsPillArch = nullptr;
     QLabel *m_xbpsPillRepo = nullptr;
     QLabel *m_xbpsPillDeps = nullptr;
+    QFrame *m_xbpsProgressCard = nullptr;
+    QLabel *m_xbpsProgressPhaseLabel = nullptr;
+    QLabel *m_xbpsProgressStatusLabel = nullptr;
+    QLabel *m_xbpsProgressMetaLabel = nullptr;
+    QProgressBar *m_xbpsProgressBar = nullptr;
+    QLabel *m_xbpsProgressPctLabel = nullptr;
+    QVariantAnimation *m_xbpsProgressAnim = nullptr;
     QPushButton *m_xbpsClearButton = nullptr;
     QPushButton *m_xbpsCopyCmdButton = nullptr;
     QPushButton *m_xbpsHomepageButton = nullptr;

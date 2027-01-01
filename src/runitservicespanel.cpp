@@ -35,6 +35,7 @@
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QStyleOptionViewItem>
 #include <QStyledItemDelegate>
 #include <QTabBar>
@@ -53,6 +54,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <utility>
 
 namespace
 {
@@ -234,7 +236,7 @@ public:
         f.setBold(true);
         m_titleLabel->setFont(f);
         row->addWidget(m_titleLabel, 0, Qt::AlignVCenter);
-        row->addSpacing(12);
+        row->addSpacing(8);
 
         m_summaryLabel = new QLabel(this);
         m_summaryLabel->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(mutedColor.name()));
@@ -701,7 +703,7 @@ void RunitServicesPanel::buildUi()
     metaCol->addLayout(titleRow);
 
     m_subtitleLabel = new QLabel(
-        tr("Manage Void Linux runit services in /etc/sv and /var/service with live /proc telemetry, Void + Plasma conflict guards, service file details, and socklog log viewing."),
+        tr("Manage Void Linux runit services in /etc/sv and /var/service with live /proc telemetry, conflict guards, and socklog logs."),
         statusCard);
     QFont subFont = m_subtitleLabel->font();
     subFont.setPointSizeF(qMax(8.5, subFont.pointSizeF() - 0.5));
@@ -1174,7 +1176,7 @@ void RunitServicesPanel::retranslateUi()
 {
     if (m_subtitleLabel) {
         m_subtitleLabel->setText(
-            tr("Manage Void Linux runit services in /etc/sv and /var/service with live /proc telemetry, Void + Plasma conflict guards, service file details, and socklog log viewing."));
+            tr("Manage Void Linux runit services in /etc/sv and /var/service with live /proc telemetry, conflict guards, and socklog logs."));
     }
     if (m_searchEdit) {
         m_searchEdit->setPlaceholderText(tr("Filter runit services by name, package, command, or description…"));
@@ -1282,6 +1284,9 @@ void RunitServicesPanel::retranslateUi()
     RunitServiceEngine::evaluateDiagnostics(m_services);
 
     const QString keep = selectedService() ? selectedService()->name : QString();
+    if (m_emittedLoading) {
+        emit loadingStateChanged(true, tr("Scanning runit services…"));
+    }
     populateTree(keep);
     updateStatusSummary();
     updateActionButtons();
@@ -1314,6 +1319,10 @@ void RunitServicesPanel::startScan(bool resolveXbpsOwners)
         m_titleLabel->setText(tr("Scanning runit services…"));
         styleServiceTitlePill(m_titlePill, m_titleLabel, m_colors.info);
     }
+    if (m_services.isEmpty() || resolveXbpsOwners) {
+        m_emittedLoading = true;
+        emit loadingStateChanged(true, tr("Scanning runit services…"));
+    }
 
     const RunitServiceEngine engineCopy = m_engine;
     QPointer<RunitServicesPanel> guard(this);
@@ -1334,6 +1343,10 @@ void RunitServicesPanel::startScan(bool resolveXbpsOwners)
                 guard->updateStatusSummary();
                 guard->updateActionButtons();
                 guard->updateDetailsPanel();
+                if (guard->m_emittedLoading) {
+                    guard->m_emittedLoading = false;
+                    emit guard->loadingStateChanged(false, QString());
+                }
             },
             Qt::QueuedConnection);
     });
@@ -1403,7 +1416,7 @@ void RunitServicesPanel::populateTree(const QString &preserveName)
         auto *item = new ServiceTreeItem(m_tree);
         QString displayName = s.name;
         if (s.isAlias && !s.aliasTarget.isEmpty()) {
-            displayName += QStringLiteral("  → %1").arg(s.aliasTarget);
+            displayName += QStringLiteral(" → %1").arg(s.aliasTarget);
         }
         item->setText(kColService, displayName);
         item->setData(kColService, kServiceNameRole, s.name);
@@ -1692,10 +1705,10 @@ void RunitServicesPanel::updateDetailsPanel()
     if (m_detailsSummaryLabel) {
         QString sum = svc->name;
         if (!svc->svPath.isEmpty()) {
-            sum += QStringLiteral("  ·  ") + svc->svPath;
+            sum += QStringLiteral(" · ") + svc->svPath;
         }
         if (!svc->description.isEmpty()) {
-            sum += QStringLiteral("  ·  ") + svc->description;
+            sum += QStringLiteral(" · ") + svc->description;
         }
         m_detailsSummaryLabel->setText(sum);
     }
@@ -1721,10 +1734,10 @@ void RunitServicesPanel::updateDetailsPanel()
 
     QString pathLine = tr("Definition: %1").arg(svc->svPath);
     if (!svc->servicePath.isEmpty()) {
-        pathLine += QStringLiteral("  ·  ") + tr("Link: %1").arg(svc->servicePath);
+        pathLine += QStringLiteral(" · ") + tr("Link: %1").arg(svc->servicePath);
     }
     if (!flags.isEmpty()) {
-        pathLine += QStringLiteral("  ·  ") + tr("Files: %1").arg(flags.join(QStringLiteral(", ")));
+        pathLine += QStringLiteral(" · ") + tr("Files: %1").arg(flags.join(QStringLiteral(", ")));
     }
     if (m_detailDefBox && m_detailDefLabel) {
         m_detailDefBox->setVisible(true);

@@ -39,6 +39,7 @@
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStyle>
 #include <QStyleOptionViewItem>
 #include <QStyledItemDelegate>
 #include <QSysInfo>
@@ -1065,7 +1066,7 @@ void MaintenancePanel::buildUi()
     rightLayout->setContentsMargins(4, 0, 0, 0);
     rightLayout->setSpacing(10);
 
-    // ---- Recessed status header card (compact single-row with balanced breathing room) ----
+    // ---- Recessed status header card (2-row layout matching XBPS, AppImages, Orphans, Services & Log) ----
     m_statusCard = new QFrame(rightPanel);
     m_statusCard->setObjectName(QStringLiteral("maintStatusCard"));
     m_statusCard->setStyleSheet(
@@ -1075,13 +1076,17 @@ void MaintenancePanel::buildUi()
                        " border-radius: 6px; }")
             .arg(stripBg, borderCol));
 
-    auto *cardOuter = new QVBoxLayout(m_statusCard);
-    cardOuter->setContentsMargins(12, 8, 12, 8);
-    cardOuter->setSpacing(4);
+    auto *cardLayout = new QHBoxLayout(m_statusCard);
+    cardLayout->setContentsMargins(12, 8, 12, 8);
+    cardLayout->setSpacing(12);
 
-    auto *topRow = new QHBoxLayout();
-    topRow->setContentsMargins(0, 0, 0, 0);
-    topRow->setSpacing(10);
+    auto *metaCol = new QVBoxLayout();
+    metaCol->setContentsMargins(0, 0, 0, 0);
+    metaCol->setSpacing(4);
+
+    auto *titleRow = new QHBoxLayout();
+    titleRow->setContentsMargins(0, 0, 0, 0);
+    titleRow->setSpacing(8);
 
     m_statusTitlePill = new QFrame(m_statusCard);
     m_statusTitlePill->setObjectName(QStringLiteral("maintStatusTitlePill"));
@@ -1095,17 +1100,28 @@ void MaintenancePanel::buildUi()
     titleFont.setBold(true);
     m_statusTitleLabel->setFont(titleFont);
     titlePillLayout->addWidget(m_statusTitleLabel, 0, Qt::AlignVCenter);
-    topRow->addWidget(m_statusTitlePill, 0, Qt::AlignVCenter);
+    titleRow->addWidget(m_statusTitlePill, 0, Qt::AlignVCenter);
 
     QFont subFont = QFontDatabase::systemFont(QFontDatabase::GeneralFont);
     subFont.setPointSizeF(qMax(8.5, subFont.pointSizeF() - 0.5));
+
+    m_summaryMetaLabel = new QLabel(m_statusCard);
+    m_summaryMetaLabel->setFont(subFont);
+    m_summaryMetaLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    m_summaryMetaLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; background: transparent; }").arg(mutedCol));
+    m_summaryMetaLabel->hide();
+    titleRow->addWidget(m_summaryMetaLabel, 0, Qt::AlignVCenter);
+    titleRow->addStretch(1);
+    metaCol->addLayout(titleRow);
 
     m_statusSubtitleLabel = new QLabel(tr("Select a maintenance mode and press Run to start."), m_statusCard);
     m_statusSubtitleLabel->setFont(subFont);
     m_statusSubtitleLabel->setWordWrap(true);
     m_statusSubtitleLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_statusSubtitleLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; background: transparent; }").arg(mutedCol));
-    topRow->addWidget(m_statusSubtitleLabel, 1, Qt::AlignVCenter);
+    metaCol->addWidget(m_statusSubtitleLabel);
+
+    cardLayout->addLayout(metaCol, 1);
 
     QFont pillFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     pillFont.setPointSize(9);
@@ -1129,16 +1145,7 @@ void MaintenancePanel::buildUi()
     pillsRow->addWidget(m_pillWarn, 0, Qt::AlignVCenter);
     pillsRow->addWidget(m_pillCrit, 0, Qt::AlignVCenter);
     pillsRow->addWidget(m_pillExcluded, 0, Qt::AlignVCenter);
-    topRow->addLayout(pillsRow, 0);
-
-    cardOuter->addLayout(topRow);
-
-    m_summaryMetaLabel = new QLabel(m_statusCard);
-    m_summaryMetaLabel->setFont(subFont);
-    m_summaryMetaLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    m_summaryMetaLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; background: transparent; }").arg(mutedCol));
-    m_summaryMetaLabel->hide();
-    cardOuter->addWidget(m_summaryMetaLabel);
+    cardLayout->addLayout(pillsRow, 0);
 
     rightLayout->addWidget(m_statusCard);
 
@@ -1171,18 +1178,23 @@ void MaintenancePanel::buildUi()
 
 QWidget *MaintenancePanel::buildLeftPanel()
 {
-    auto *scroll = new QScrollArea(m_splitter);
+    auto *container = new QWidget(m_splitter);
+    container->setMinimumWidth(315);
+    auto *outerLayout = new QVBoxLayout(container);
+    outerLayout->setContentsMargins(0, 0, 4, 0);
+    outerLayout->setSpacing(8);
+
+    auto *scroll = new QScrollArea(container);
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scroll->setBackgroundRole(QPalette::Window);
     scroll->viewport()->setBackgroundRole(QPalette::Window);
-    scroll->setMinimumWidth(320);
 
     auto *panel = new QWidget(scroll);
     panel->setBackgroundRole(QPalette::Window);
     auto *content = new QVBoxLayout(panel);
-    content->setContentsMargins(0, 0, 4, 0);
+    content->setContentsMargins(0, 0, 2, 0);
     content->setSpacing(10);
 
     const bool dark = palette().color(QPalette::Window).lightness() < 128;
@@ -1282,7 +1294,9 @@ QWidget *MaintenancePanel::buildLeftPanel()
             modeLayout->addWidget(divider);
             modeLayout->addSpacing(3);
         }
-        auto *radio = new QRadioButton(modeLabel(mode), m_modeBox);
+        QString radioText = modeLabel(mode);
+        radioText.replace(QLatin1Char('&'), QStringLiteral("&&"));
+        auto *radio = new QRadioButton(radioText, m_modeBox);
         radio->setToolTip(modeDescription(mode));
         m_modeGroup->addButton(radio, static_cast<int>(mode));
         m_modeRadios[static_cast<int>(mode)] = radio;
@@ -1315,8 +1329,10 @@ QWidget *MaintenancePanel::buildLeftPanel()
 
     m_optDeep = makeCheck(
         tr("Deep clean"),
-        tr("Clean/Full only: XBPS -OO and full cache purge prompt, active socklog ('current') rotation prompt, "
-           "Mesa/NVIDIA/Qt shader caches, safe Flatpak app caches, KDE icon caches, shell/terminal command history prompt, and fstrim."));
+        tr("Clean/Full only: XBPS -OO & full cache purge prompt, purge all old kernels, active socklog rotation, "
+           "Mesa/NVIDIA/Qt/QML/GStreamer/DrKonqi/KDE Plasma caches (auto-rebuilt via fc-cache & kbuildsycoca6), "
+           "expanded Flatpak app caches & flatpak repair, opt-in shell histories, developer/container & Steam/Vulkan caches, "
+           "safe broken user symlinks, closed-browser SQLite VACUUM, and multi-SSD/NVMe fstrim."));
     m_optDryRun = makeCheck(
         tr("Dry run"),
         tr("Clean/Full/Quick update only: preview every action without deleting or modifying anything."));
@@ -1337,14 +1353,17 @@ QWidget *MaintenancePanel::buildLeftPanel()
     content->addWidget(m_optionsBox);
     content->addStretch(1);
 
-    // ---- Primary actions: Run / Stop ----
+    scroll->setWidget(panel);
+    outerLayout->addWidget(scroll, 1);
+
+    // ---- Primary actions pinned cleanly at the bottom: Run / Stop ----
     auto *buttonsRow = new QHBoxLayout();
     buttonsRow->setContentsMargins(0, 0, 0, 0);
     buttonsRow->setSpacing(8);
 
     m_runButton = new QPushButton(QIcon::fromTheme(QStringLiteral("media-playback-start")),
                                   tr("Run Check"),
-                                  panel);
+                                  container);
     m_runButton->setMinimumHeight(32);
     m_runButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     m_runButton->setToolTip(tr("Run the selected maintenance mode"));
@@ -1353,17 +1372,15 @@ QWidget *MaintenancePanel::buildLeftPanel()
 
     m_stopButton = new QPushButton(QIcon::fromTheme(QStringLiteral("process-stop")),
                                    tr("Stop"),
-                                   panel);
+                                   container);
     m_stopButton->setMinimumHeight(32);
     m_stopButton->setToolTip(tr("Stop the running maintenance job"));
     m_stopButton->setEnabled(false);
     connect(m_stopButton, &QPushButton::clicked, this, &MaintenancePanel::onStopClicked);
     buttonsRow->addWidget(m_stopButton, 0);
 
-    content->addLayout(buttonsRow);
-
-    scroll->setWidget(panel);
-    return scroll;
+    outerLayout->addLayout(buttonsRow);
+    return container;
 }
 
 QWidget *MaintenancePanel::buildResultsSubPage()
@@ -1447,16 +1464,18 @@ QWidget *MaintenancePanel::buildResultsSubPage()
     phLayout->addWidget(m_resultsEmptyTitle, 0, Qt::AlignHCenter);
 
     m_resultsEmptySub = new QLabel(
-        tr("Choose a mode on the left and press Run. Collapsible color-coded diagnostics, cleanups, and updates will stream here, and you can click any finding line to exclude it locally."),
+        tr("Choose a mode on the left and press Run. Results stream here in collapsible sections, and you can exclude any finding locally."),
         placeholderCard);
     m_resultsEmptySub->setAlignment(Qt::AlignCenter);
+    m_resultsEmptySub->setWordWrap(true);
+    m_resultsEmptySub->setMaximumWidth(560);
+    m_resultsEmptySub->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     m_resultsEmptySub->setStyleSheet(QStringLiteral("QLabel { color: %1; background: transparent; }").arg(mutedCol));
-    fixWrappedHeight(m_resultsEmptySub, 480);
 
     auto *phRow = new QHBoxLayout();
     phRow->setContentsMargins(0, 0, 0, 0);
     phRow->addStretch(1);
-    phRow->addWidget(m_resultsEmptySub);
+    phRow->addWidget(m_resultsEmptySub, 100);
     phRow->addStretch(1);
     phLayout->addLayout(phRow);
     phLayout->addStretch(1);
@@ -1494,12 +1513,14 @@ QWidget *MaintenancePanel::buildResultsSubPage()
     footerRow->setSpacing(8);
 
     m_resultsHintLabel = new QLabel(
-        tr("Click any warning, critical issue, XBPS error, or log line above to add it as a local exclusion."),
+        tr("Select findings (Ctrl/Shift + click) or a section to exclude locally."),
         page);
+    m_resultsHintLabel->setMinimumWidth(0);
     m_resultsHintLabel->setStyleSheet(QStringLiteral("QLabel { color: %1; background: transparent; }").arg(mutedCol));
     footerRow->addWidget(m_resultsHintLabel, 1, Qt::AlignVCenter);
 
     m_copyResultBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-copy")), tr("Copy Line"), page);
+    m_copyResultBtn->setMinimumHeight(30);
     m_copyResultBtn->setToolTip(tr("Copy the selected result line to the clipboard"));
     m_copyResultBtn->setEnabled(false);
     connect(m_copyResultBtn, &QPushButton::clicked, this, &MaintenancePanel::onCopyResultLineClicked);
@@ -1508,6 +1529,7 @@ QWidget *MaintenancePanel::buildResultsSubPage()
     m_excludeSelectedBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("list-add")),
                                            tr("Exclude Selected…"),
                                            page);
+    m_excludeSelectedBtn->setMinimumHeight(30);
     m_excludeSelectedBtn->setToolTip(
         tr("Add the selected finding or log line to the local exclusions database so future runs ignore it"));
     m_excludeSelectedBtn->setEnabled(false);
@@ -1674,11 +1696,12 @@ QWidget *MaintenancePanel::buildExclusionsSubPage()
     m_exclTree->setContextMenuPolicy(Qt::CustomContextMenu);
     m_exclTree->header()->setStretchLastSection(false);
     m_exclTree->header()->setSectionResizeMode(0, QHeaderView::Interactive);
-    m_exclTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    m_exclTree->header()->setSectionResizeMode(1, QHeaderView::Interactive);
     m_exclTree->header()->setSectionResizeMode(2, QHeaderView::Stretch);
     m_exclTree->header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
     m_exclTree->header()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
-    m_exclTree->setColumnWidth(0, 320);
+    m_exclTree->setColumnWidth(0, 240);
+    m_exclTree->setColumnWidth(1, 130);
     m_exclTree->setItemDelegateForColumn(
         3, new ExclusionSourceDelegate(m_colors.critical, m_colors.positive, dark, m_exclTree));
     m_exclTree->setStyleSheet(buildTableStyle(
@@ -1986,15 +2009,19 @@ void MaintenancePanel::retranslateUi()
     for (int i = 0; i < 6; ++i) {
         if (m_modeRadios[i]) {
             const auto mode = static_cast<MaintenanceMode>(i);
-            m_modeRadios[i]->setText(modeLabel(mode));
+            QString radioText = modeLabel(mode);
+            radioText.replace(QLatin1Char('&'), QStringLiteral("&&"));
+            m_modeRadios[i]->setText(radioText);
             m_modeRadios[i]->setToolTip(modeDescription(mode));
         }
     }
     if (m_optDeep) {
         m_optDeep->setText(tr("Deep clean"));
         m_optDeep->setToolTip(
-            tr("Clean/Full only: XBPS -OO and full cache purge prompt, active socklog ('current') rotation prompt, "
-               "Mesa/NVIDIA/Qt shader caches, safe Flatpak app caches, KDE icon caches, shell/terminal command history prompt, and fstrim."));
+            tr("Clean/Full only: XBPS -OO & full cache purge prompt, purge all old kernels, active socklog rotation, "
+               "Mesa/NVIDIA/Qt/QML/GStreamer/DrKonqi/KDE Plasma caches (auto-rebuilt via fc-cache & kbuildsycoca6), "
+               "expanded Flatpak app caches & flatpak repair, opt-in shell histories, developer/container & Steam/Vulkan caches, "
+               "safe broken user symlinks, closed-browser SQLite VACUUM, and multi-SSD/NVMe fstrim."));
     }
     if (m_optDryRun) {
         m_optDryRun->setText(tr("Dry run"));
@@ -2057,8 +2084,7 @@ void MaintenancePanel::retranslateUi()
     if (m_resultsEmptyTitle) m_resultsEmptyTitle->setText(tr("No maintenance results yet"));
     if (m_resultsEmptySub) {
         m_resultsEmptySub->setText(
-            tr("Choose a mode on the left and press Run. Collapsible color-coded diagnostics, cleanups, and updates will stream here, and you can click any finding line to exclude it locally."));
-        fixWrappedHeight(m_resultsEmptySub, 480);
+            tr("Choose a mode on the left and press Run. Results stream here in collapsible sections, and you can exclude any finding locally."));
     }
     if (m_copyResultBtn) m_copyResultBtn->setText(tr("Copy Line"));
     if (m_excludeSelectedBtn) m_excludeSelectedBtn->setText(tr("Exclude Selected…"));
@@ -2118,6 +2144,9 @@ void MaintenancePanel::retranslateUi()
     if (m_exclResetBtn) m_exclResetBtn->setText(tr("Reset Defaults…"));
     if (m_exclRemoveBtn) m_exclRemoveBtn->setText(tr("Remove"));
 
+    if (m_emittedLoading) {
+        emit loadingStateChanged(true, tr("Running %1…").arg(modeLabel(m_activeMode)));
+    }
     updateModeUi();
     updateSummaryPills();
     updateResultsButtons();
@@ -2208,15 +2237,15 @@ QString MaintenancePanel::modeDescription(MaintenanceMode mode) const
 {
     switch (mode) {
     case MaintenanceMode::Check:
-        return tr("Read-only Void Linux + KDE audit: kernel, runit services, DKMS/GPU, storage, tuning, XBPS integrity/holds/unconfigured packages, /etc/*.new-* merges, xcheckrestart stale libraries, Flatpak, and logs.");
+        return tr("Parallel read-only Void Linux + KDE audit: kernel, runit services, DKMS/GPU (Intel/AMD/NVIDIA, RTD3, Vulkan, VA-API), storage (inodes, /etc/fstab, PSI, deep SMART/NVMe), tuning, XBPS integrity/alternatives/updates/merges, xcheckrestart, Flatpak, and logs.");
     case MaintenanceMode::Clean:
-        return tr("Safe cleanup of XBPS cache/orphans, pending xbps-reconfigure -a, old kernels (vkpurge), Flatpak runtimes, user caches, Trash, and stale temp files.");
+        return tr("Safe cleanup of XBPS cache/orphans, pending xbps-reconfigure -a, older kernels (keeping newest fallback), rotated /var/log archives, Flatpak runtimes, closed browser/Electron & KDE/fontconfig caches, crash reports, Trash, and /tmp + /var/tmp.");
     case MaintenanceMode::Full:
         return tr("Run the full read-only health audit first, then the safe cleanup in the same job.");
     case MaintenanceMode::Logs:
         return tr("Analyze dmesg and socklog for real errors and warnings, applying your local exclusion rules.");
     case MaintenanceMode::Gpu:
-        return tr("Inspect DKMS kernel modules, detected Intel/AMD/NVIDIA GPUs, audio session daemons, and Flatpak health.");
+        return tr("Inspect DKMS kernel modules, Intel/AMD/NVIDIA telemetry, hybrid RTD3 power state, Vulkan & VA-API acceleration, audio session daemons, and Flatpak health.");
     case MaintenanceMode::QuickUpdate:
         return tr("Update XBPS system packages and Flatpaks, run built-in KDE Plasma refresh, check stale libraries (xcheckrestart), then choose installed Linux kernel(s) to regenerate initramfs and update GRUB.");
     }
@@ -2459,8 +2488,10 @@ void MaintenancePanel::onRunClicked()
     m_lastRunHits.clear();
     m_currentRunLogStartIdx = m_maintLogs.size();
     resetResults();
-    if (m_resultsStack) m_resultsStack->setCurrentIndex(kResultsViewPage);
     if (m_subTabs) m_subTabs->setCurrentIndex(kSubTabResults);
+    if (m_resultsStack) m_resultsStack->setCurrentIndex(kResultsViewPage);
+    m_emittedLoading = true;
+    emit loadingStateChanged(true, tr("Running %1…").arg(modeLabel(mode)));
 
     setStatusHeader(m_colors.info,
                     tr("Running %1…").arg(modeLabel(mode)),
@@ -2667,6 +2698,10 @@ void MaintenancePanel::applyResultsWrapMode(bool wrap)
 
 void MaintenancePanel::handleSectionAdded(const QString &title)
 {
+    if (m_emittedLoading) {
+        m_emittedLoading = false;
+        emit loadingStateChanged(false, QString());
+    }
     if (m_resultsStack && m_resultsStack->currentIndex() != kResultsViewPage) {
         m_resultsStack->setCurrentIndex(kResultsViewPage);
     }
@@ -2773,6 +2808,10 @@ void MaintenancePanel::handleSectionReplaced(const QString &title)
 
 void MaintenancePanel::handleEntryAdded(const MaintenanceResultEntry &entry)
 {
+    if (m_emittedLoading) {
+        m_emittedLoading = false;
+        emit loadingStateChanged(false, QString());
+    }
     if (m_resultsStack && m_resultsStack->currentIndex() != kResultsViewPage) {
         m_resultsStack->setCurrentIndex(kResultsViewPage);
     }
@@ -3286,11 +3325,11 @@ void MaintenancePanel::updateResultsButtons()
                    && m_resultsTree && m_resultsTree->topLevelItemCount() == 0
                    && m_summary.totalExcludedCount() > 0) {
             m_resultsHintLabel->setText(
-                tr("%1 item(s) were suppressed. Enable 'Show excluded / ignored items' and run again to inspect them here.")
+                tr("%1 suppressed. Enable 'Show excluded' and re-run to inspect.")
                     .arg(m_summary.totalExcludedCount()));
         } else {
             m_resultsHintLabel->setText(
-                tr("Select one or multiple findings (Ctrl/Shift + click or drag) or a whole group/section to exclude locally."));
+                tr("Select findings (Ctrl/Shift + click) or a section to exclude locally."));
         }
     }
 }
@@ -3837,6 +3876,13 @@ void MaintenancePanel::handleRunFinished(const MaintenanceSummary &summary)
     populateExclusionsTree();
     updateSummaryPills();
     renderResultsView();
+    if (m_emittedLoading) {
+        m_emittedLoading = false;
+        emit loadingStateChanged(false, QString());
+    }
+    if (m_resultsStack) {
+        m_resultsStack->setCurrentIndex(m_resultRows.isEmpty() ? kResultsPlaceholderPage : kResultsViewPage);
+    }
     refreshSystemInfoCard();
 
     const QString doneLabel = completionLabel(m_activeMode);
@@ -4233,14 +4279,14 @@ void MaintenancePanel::populateExclusionsTree(const QString &preserveId)
         item->setData(3, kExclBuiltInRole, e.builtIn);
         item->setData(3, kExclEnabledRole, e.enabled);
         if (e.builtIn) {
-            item->setText(3, tr("Built-in (locked)"));
+            item->setText(3, tr("Built-in"));
             item->setToolTip(
                 3,
                 tr("Universal Void Linux + KDE default rule: locked (cannot be deleted), "
                    "but you can uncheck it to disable it."));
             item->setForeground(3, QBrush(m_colors.critical));
         } else {
-            item->setText(3, tr("Manual (removable)"));
+            item->setText(3, tr("Manual"));
             item->setToolTip(
                 3,
                 tr("Manual rule saved in your local database: can be toggled or permanently removed."));

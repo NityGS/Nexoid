@@ -23,7 +23,18 @@ private slots:
     void detectInstalledKernelsDynamic();
     void parseUnconfiguredXbpsPackagesDetection();
     void rollbackSectionDeltaClearsStaleErrorsAndExclusions();
+    void parsePsiMetricsAndThresholds();
+    void parseSmartctlAndNvmeJsonReports();
+    void validateFstabContentDetectsIssues();
+    void parseXbpsAlternativesAndPendingUpdates();
+    void parseVulkanAndVaApiSummaries();
+    void runParallelCheckModeDeterministicOrder();
     void runGpuModeSmokeAndCancel();
+    void selectOldKernelsToPurgeKeepsNewestFallback();
+    void collectSafeDesktopAppCachesRespectsRunningAndProtectsSecrets();
+    void findSafeBrokenSymlinksOnlyScansSafeFolders();
+    void parseTrimCapableMountsSkipsHddAndDeduplicatesBindMounts();
+    void collectFirefoxFamilySqliteDbsSkipsRunningAndLocked();
 };
 
 void TestMaintenanceEngine::formatBytesFormatting()
@@ -278,6 +289,244 @@ void TestMaintenanceEngine::rollbackSectionDeltaClearsStaleErrorsAndExclusions()
     QVERIFY(!s.exclusionSampleLists.contains(QStringLiteral("log-rule")));
 }
 
+void TestMaintenanceEngine::parsePsiMetricsAndThresholds()
+{
+    const QString memPsiTxt = QStringLiteral(
+        "some avg10=1.25 avg60=0.50 avg300=0.10 total=224284\n"
+        "full avg10=0.40 avg60=0.05 avg300=0.00 total=222877\n");
+    const MaintenanceEngine::PsiMetric m = MaintenanceEngine::parsePsiMetrics(memPsiTxt);
+    QVERIFY(m.valid);
+    QVERIFY(m.hasFull);
+    QCOMPARE(m.someAvg10, 1.25);
+    QCOMPARE(m.someAvg60, 0.50);
+    QCOMPARE(m.someAvg300, 0.10);
+    QCOMPARE(m.fullAvg10, 0.40);
+    QCOMPARE(m.fullAvg60, 0.05);
+
+    const QString cpuPsiTxt = QStringLiteral("some avg10=2.00 avg60=1.50 avg300=0.75 total=11205864\n");
+    const MaintenanceEngine::PsiMetric c = MaintenanceEngine::parsePsiMetrics(cpuPsiTxt);
+    QVERIFY(c.valid);
+    QVERIFY(!c.hasFull);
+    QCOMPARE(c.someAvg60, 1.50);
+
+    QVERIFY(!MaintenanceEngine::parsePsiMetrics(QString()).valid);
+}
+
+void TestMaintenanceEngine::parseSmartctlAndNvmeJsonReports()
+{
+    const QString smartNvmeJson = QStringLiteral(R"({
+        "model_name": "SAMSUNG MZVL4512HBLU-00BTW",
+        "device": { "protocol": "NVMe" },
+        "smart_status": { "passed": true },
+        "temperature": { "current": 41 },
+        "power_on_time": { "hours": 1520 },
+        "nvme_smart_health_information_log": {
+            "critical_warning": 0,
+            "temperature": 41,
+            "available_spare": 100,
+            "available_spare_threshold": 10,
+            "percentage_used": 6,
+            "media_errors": 0,
+            "power_on_hours": 1520
+        }
+    })");
+    const MaintenanceEngine::DiskSmartReport r1 =
+        MaintenanceEngine::parseSmartctlJson(smartNvmeJson, QStringLiteral("/dev/nvme0n1"));
+    QVERIFY(r1.valid);
+    QVERIFY(r1.hasSmartStatus);
+    QVERIFY(r1.passed);
+    QCOMPARE(r1.protocol, QStringLiteral("NVMe"));
+    QCOMPARE(r1.model, QStringLiteral("SAMSUNG MZVL4512HBLU-00BTW"));
+    QCOMPARE(r1.temperatureC, 41);
+    QCOMPARE(r1.percentageUsed, 6);
+    QCOMPARE(r1.availableSpare, 100);
+    QCOMPARE(r1.availableSpareThreshold, 10);
+    QCOMPARE(r1.powerOnHours, 1520);
+
+    const QString smartAtaJson = QStringLiteral(R"({
+        "model_name": "Crucial MX500",
+        "device": { "protocol": "ATA" },
+        "smart_status": { "passed": true },
+        "temperature": { "current": 36 },
+        "ata_smart_attributes": {
+            "table": [
+                { "id": 5, "name": "Reallocated_Sector_Ct", "value": 100, "raw": { "value": 2 } },
+                { "id": 197, "name": "Current_Pending_Sector", "value": 100, "raw": { "value": 1 } },
+                { "id": 198, "name": "Offline_Uncorrectable", "value": 100, "raw": { "value": 0 } },
+                { "id": 231, "name": "SSD_Life_Left", "value": 88, "raw": { "value": 0 } }
+            ]
+        }
+    })");
+    const MaintenanceEngine::DiskSmartReport r2 =
+        MaintenanceEngine::parseSmartctlJson(smartAtaJson, QStringLiteral("/dev/sda"));
+    QVERIFY(r2.valid);
+    QCOMPARE(r2.reallocatedSectors, 2);
+    QCOMPARE(r2.pendingSectors, 1);
+    QCOMPARE(r2.uncorrectableSectors, 0);
+    QCOMPARE(r2.percentageUsed, 12);
+
+    const QString nvmeCliJson = QStringLiteral(R"({
+        "critical_warning": 0,
+        "temperature": 313,
+        "avail_spare": 98,
+        "spare_thresh": 10,
+        "percent_used": 9,
+        "media_errors": 0,
+        "power_on_hours": 840
+    })");
+    const MaintenanceEngine::DiskSmartReport r3 =
+        MaintenanceEngine::parseNvmeSmartLogJson(nvmeCliJson, QStringLiteral("/dev/nvme0n1"));
+    QVERIFY(r3.valid);
+    QVERIFY(r3.passed);
+    QCOMPARE(r3.temperatureC, 40);
+    QCOMPARE(r3.percentageUsed, 9);
+    QCOMPARE(r3.availableSpare, 98);
+    QCOMPARE(r3.powerOnHours, 840);
+}
+
+void TestMaintenanceEngine::validateFstabContentDetectsIssues()
+{
+    const QString fstab = QStringLiteral(
+        "# Void Linux fstab\n"
+        "UUID=b47c8a97-3b59-4a6e-a655-d3c0514b3a02 / btrfs defaults,noatime 0 0\n"
+        "UUID=2B51-3285 /boot/efi vfat defaults,fmask=0077,dmask=0077 0 2\n"
+        "tmpfs /tmp tmpfs defaults,nosuid,nodev,size=4G 0 0\n"
+        "UUID=deadbeef-0000-0000-0000-000000000000 /mnt/data ext4 defaults 0 2\n"
+        "UUID=cafe1234 /mnt/usb ext4 defaults,nofail 0 0\n"
+        "UUID=skipme /mnt/manual ext4 defaults,noauto 0 0\n"
+        "broken_line_only_two_cols /mnt/bad\n");
+
+    const QSet<QString> uuids = {
+        QStringLiteral("b47c8a97-3b59-4a6e-a655-d3c0514b3a02"),
+        QStringLiteral("2B51-3285"),
+    };
+    const MaintenanceEngine::FstabValidationResult res = MaintenanceEngine::validateFstabContent(
+        fstab, uuids, {}, {}, {}, [](const QString &) { return false; });
+
+    QCOMPARE(res.verifiedDeviceEntries, 2);
+    QCOMPARE(res.issues.size(), 3);
+    QCOMPARE(res.issues[0].severity, MaintenanceEngine::FstabCheckIssue::Crit);
+    QCOMPARE(res.issues[0].mountPoint, QStringLiteral("/mnt/data"));
+    QCOMPARE(res.issues[1].severity, MaintenanceEngine::FstabCheckIssue::Info);
+    QCOMPARE(res.issues[1].mountPoint, QStringLiteral("/mnt/usb"));
+    QCOMPARE(res.issues[2].severity, MaintenanceEngine::FstabCheckIssue::Warn);
+}
+
+void TestMaintenanceEngine::parseXbpsAlternativesAndPendingUpdates()
+{
+    const QString altOut = QStringLiteral(
+        "awk\n"
+        " - gawk (current)\n"
+        "  - awk:/usr/bin/gawk\n"
+        "  - awk.1:/usr/share/man/man1/gawk.1\n"
+        "initramfs\n"
+        " - dracut (current)\n"
+        "  - /etc/kernel.d/post-install/20-initramfs:/usr/libexec/dracut/kernel-hook-postinst\n"
+        "sh\n"
+        " - dash (current)\n"
+        "  - sh:/usr/bin/dash\n"
+        " - bash\n"
+        "  - sh:/usr/bin/bash\n");
+    const QVector<MaintenanceEngine::XbpsAlternativeGroup> groups =
+        MaintenanceEngine::parseXbpsAlternatives(altOut);
+    QCOMPARE(groups.size(), 3);
+    QCOMPARE(groups[0].groupName, QStringLiteral("awk"));
+    QCOMPARE(groups[0].currentProvider, QStringLiteral("gawk"));
+    QCOMPARE(groups[0].links.size(), 2);
+    QCOMPARE(groups[0].links[0].linkPath, QStringLiteral("/usr/bin/awk"));
+    QCOMPARE(groups[0].links[1].linkPath, QStringLiteral("/usr/share/man/man1/awk.1"));
+    QCOMPARE(groups[1].links.size(), 1);
+    QCOMPARE(groups[1].links[0].linkPath, QStringLiteral("/etc/kernel.d/post-install/20-initramfs"));
+    QCOMPARE(groups[2].links.size(), 1); // ignores non-current 'bash' provider
+
+    const QString xbpsDryRun = QStringLiteral(
+        "[*] Updating repository `https://repo-default.voidlinux.org/current/x86_64-repodata' ...\n"
+        "firefox-136.0_1 update x86_64 https://repo-default.voidlinux.org/current 268435456 89128960\n"
+        "mesa-26.2.9_1 update x86_64 https://repo-default.voidlinux.org/current 64000000 18500000\n");
+    const QVector<MaintenanceEngine::XbpsPendingUpdate> xbpsUpdates =
+        MaintenanceEngine::parseXbpsPendingUpdates(xbpsDryRun);
+    QCOMPARE(xbpsUpdates.size(), 2);
+    QCOMPARE(xbpsUpdates[0].pkgver, QStringLiteral("firefox-136.0_1"));
+    QCOMPARE(xbpsUpdates[0].action, QStringLiteral("update"));
+    QCOMPARE(xbpsUpdates[0].downloadBytes, 89128960);
+
+    const QString fpOut = QStringLiteral(
+        "Application\tBranch\n"
+        "org.mozilla.firefox\tstable\n"
+        "org.freedesktop.Platform\t24.08\n");
+    const QStringList fpUpdates = MaintenanceEngine::parseFlatpakPendingUpdates(fpOut);
+    QCOMPARE(fpUpdates,
+             (QStringList{QStringLiteral("org.mozilla.firefox (stable)"),
+                          QStringLiteral("org.freedesktop.Platform (24.08)")}));
+}
+
+void TestMaintenanceEngine::parseVulkanAndVaApiSummaries()
+{
+    const QString vkOut = QStringLiteral(
+        "Vulkan Instance Version: 1.4.370\n"
+        "Devices:\n"
+        "========\n"
+        "GPU0:\n"
+        "\tdeviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n"
+        "\tdeviceName = NVIDIA GeForce RTX 3050 Laptop GPU\n"
+        "\tdriverInfo = 620.85.02\n"
+        "GPU1:\n"
+        "\tdeviceType = PHYSICAL_DEVICE_TYPE_CPU\n"
+        "\tdeviceName = llvmpipe (LLVM 20.1.0, 256 bits)\n"
+        "\tdriverInfo = Mesa 26.2.8\n");
+    const MaintenanceEngine::VulkanSummaryInfo vk = MaintenanceEngine::parseVulkanInfoSummary(vkOut);
+    QVERIFY(vk.valid);
+    QCOMPARE(vk.instanceVersion, QStringLiteral("1.4.370"));
+    QCOMPARE(vk.devices.size(), 2);
+    QCOMPARE(vk.devices[0].name, QStringLiteral("NVIDIA GeForce RTX 3050 Laptop GPU"));
+    QVERIFY(!vk.devices[0].isSoftware);
+    QVERIFY(vk.devices[1].isSoftware);
+
+    const QString vaOut = QStringLiteral(
+        "vainfo: VA-API version: 1.22 (libva 2.22.0)\n"
+        "vainfo: Driver version: Intel iHD driver for Intel(R) Gen Graphics - 25.1.0\n"
+        "vainfo: Supported profile and entrypoints\n"
+        "      VAProfileH264High               :\tVAEntrypointVLD\n"
+        "      VAProfileHEVCMain10             :\tVAEntrypointVLD\n"
+        "      VAProfileVP9Profile0            :\tVAEntrypointVLD\n"
+        "      VAProfileAV1Profile0            :\tVAEntrypointVLD\n"
+        "      VAProfileH264High               :\tVAEntrypointEncSlice\n");
+    const MaintenanceEngine::VaApiSummaryInfo va = MaintenanceEngine::parseVaInfoOutput(vaOut);
+    QVERIFY(va.valid);
+    QCOMPARE(va.decodeProfileCount, 4);
+    QVERIFY(va.hasH264);
+    QVERIFY(va.hasHevc);
+    QVERIFY(va.hasVp9);
+    QVERIFY(va.hasAv1);
+    QVERIFY(va.driverVersion.contains(QStringLiteral("Intel iHD")));
+}
+
+void TestMaintenanceEngine::runParallelCheckModeDeterministicOrder()
+{
+    MaintenanceDatabase db;
+    MaintenanceOptions opts;
+    opts.mode = MaintenanceMode::Check;
+    opts.noSudo = true;
+
+    QStringList sections;
+    MaintenanceCallbacks cb;
+    cb.onSection = [&](const QString &s) { sections.append(s); };
+
+    const MaintenanceSummary summary = MaintenanceEngine::run(opts, db, cb);
+    QVERIFY(summary.completed);
+    QVERIFY(!summary.canceled);
+    QCOMPARE(sections.size(), 8);
+    // Verify canonical deterministic section ordering despite parallel worker execution
+    QVERIFY(sections[0].contains(QStringLiteral("Kernel")));
+    QVERIFY(sections[1].contains(QStringLiteral("runit")));
+    QVERIFY(sections[2].contains(QStringLiteral("GPU")));
+    QVERIFY(sections[3].contains(QStringLiteral("Storage")));
+    QVERIFY(sections[4].contains(QStringLiteral("Plasma")));
+    QVERIFY(sections[5].contains(QStringLiteral("XBPS")));
+    QVERIFY(sections[6].contains(QStringLiteral("Flatpak")));
+    QVERIFY(sections[7].contains(QStringLiteral("Log")));
+}
+
 void TestMaintenanceEngine::runGpuModeSmokeAndCancel()
 {
     MaintenanceDatabase db;
@@ -303,6 +552,208 @@ void TestMaintenanceEngine::runGpuModeSmokeAndCancel()
     const MaintenanceSummary canceledSummary = MaintenanceEngine::run(opts, db, cb);
     QVERIFY(canceledSummary.canceled);
     QCOMPARE(canceledSummary.statusKey, QStringLiteral("CANCELLED"));
+}
+
+void TestMaintenanceEngine::selectOldKernelsToPurgeKeepsNewestFallback()
+{
+    QVERIFY(MaintenanceEngine::selectOldKernelsToPurge({}, true).isEmpty());
+
+    // Single fallback kernel is preserved in standard Clean, purged in Deep clean
+    const QStringList one = {QStringLiteral("6.12.22_1")};
+    QVERIFY(MaintenanceEngine::selectOldKernelsToPurge(one, true).isEmpty());
+    QCOMPARE(MaintenanceEngine::selectOldKernelsToPurge(one, false), one);
+
+    // Numeric ordering: 6.12.9_1 < 6.12.22_1 < 6.18.71_1 -> keep 6.18.71_1 in standard Clean
+    const QStringList many = {
+        QStringLiteral("6.12.22_1"),
+        QStringLiteral("6.18.71_1"),
+        QStringLiteral("6.12.9_1"),
+    };
+    const QStringList stdPurge = MaintenanceEngine::selectOldKernelsToPurge(many, true);
+    QCOMPARE(stdPurge, (QStringList{QStringLiteral("6.12.9_1"), QStringLiteral("6.12.22_1")}));
+
+    const QStringList deepPurge = MaintenanceEngine::selectOldKernelsToPurge(many, false);
+    QCOMPARE(deepPurge,
+             (QStringList{QStringLiteral("6.12.9_1"), QStringLiteral("6.12.22_1"), QStringLiteral("6.18.71_1")}));
+}
+
+void TestMaintenanceEngine::collectSafeDesktopAppCachesRespectsRunningAndProtectsSecrets()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString home = tmp.path();
+
+    auto writeBlob = [](const QString &path, int bytes) {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QByteArray(bytes, 'a'));
+    };
+
+    // Closed Firefox: cache2 (2 MiB) + sensitive places.sqlite (must NEVER be returned)
+    writeBlob(home + QStringLiteral("/.cache/mozilla/firefox/abc.default/cache2/data.bin"), 2 * 1024 * 1024);
+    writeBlob(home + QStringLiteral("/.mozilla/firefox/abc.default/places.sqlite"), 2 * 1024 * 1024);
+
+    // Running Discord: Cache (2 MiB) + sensitive Local Storage (must be skipped because running)
+    writeBlob(home + QStringLiteral("/.config/discord/Cache/cache_blob"), 2 * 1024 * 1024);
+    writeBlob(home + QStringLiteral("/.config/discord/Local Storage/leveldb/0001.ldb"), 2 * 1024 * 1024);
+
+    // Closed VS Code: GPUCache (1.5 MiB) + sensitive User/settings.json (must NEVER be returned)
+    writeBlob(home + QStringLiteral("/.config/Code/GPUCache/data_0"), 1536 * 1024);
+    writeBlob(home + QStringLiteral("/.config/Code/User/settings.json"), 1024);
+
+    const QSet<QString> runningComms = {QStringLiteral("Discord")};
+    const QStringList runningCmdlines = {QStringLiteral("/opt/Discord/Discord --type=renderer")};
+    QStringList skipped;
+
+    const auto targets = MaintenanceEngine::collectSafeDesktopAppCaches(home, runningComms, runningCmdlines, &skipped);
+    QCOMPARE(skipped, QStringList{QStringLiteral("Discord")});
+    QCOMPARE(targets.size(), 2);
+
+    QStringList names;
+    for (const auto &t : targets) {
+        names.append(t.appName);
+        for (const QString &d : t.cacheDirs) {
+            QVERIFY(!d.contains(QStringLiteral("Local Storage")));
+            QVERIFY(!d.contains(QStringLiteral("Cookies")));
+            QVERIFY(!d.contains(QStringLiteral("places.sqlite")));
+            QVERIFY(!d.contains(QStringLiteral("/User")));
+        }
+    }
+    QVERIFY(names.contains(QStringLiteral("Firefox")));
+    QVERIFY(names.contains(QStringLiteral("VS Code")));
+    QVERIFY(!names.contains(QStringLiteral("Discord")));
+}
+
+void TestMaintenanceEngine::findSafeBrokenSymlinksOnlyScansSafeFolders()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString home = tmp.path();
+
+    QVERIFY(QDir().mkpath(home + QStringLiteral("/.local/share/applications")));
+    QVERIFY(QDir().mkpath(home + QStringLiteral("/.config/autostart")));
+    QVERIFY(QDir().mkpath(home + QStringLiteral("/.local/bin")));
+    QVERIFY(QDir().mkpath(home + QStringLiteral("/projects")));
+
+    const QString validTarget = home + QStringLiteral("/real_file");
+    {
+        QFile f(validTarget);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("ok");
+    }
+
+    const QString brokenApp = home + QStringLiteral("/.local/share/applications/dead.desktop");
+    const QString validApp = home + QStringLiteral("/.local/share/applications/live.desktop");
+    const QString brokenBin = home + QStringLiteral("/.local/bin/deadtool");
+    const QString brokenHomeRoot = home + QStringLiteral("/external_disk_link");
+    const QString brokenProject = home + QStringLiteral("/projects/unmounted_link");
+
+    QVERIFY(QFile::link(home + QStringLiteral("/nonexistent-1"), brokenApp));
+    QVERIFY(QFile::link(validTarget, validApp));
+    QVERIFY(QFile::link(home + QStringLiteral("/nonexistent-2"), brokenBin));
+    QVERIFY(QFile::link(home + QStringLiteral("/nonexistent-3"), brokenHomeRoot));
+    QVERIFY(QFile::link(home + QStringLiteral("/nonexistent-4"), brokenProject));
+
+    const QStringList broken = MaintenanceEngine::findSafeBrokenSymlinks(home);
+    QCOMPARE(broken.size(), 2);
+    QVERIFY(broken.contains(brokenApp));
+    QVERIFY(broken.contains(brokenBin));
+    QVERIFY(!broken.contains(validApp));
+    QVERIFY(!broken.contains(brokenHomeRoot));
+    QVERIFY(!broken.contains(brokenProject));
+}
+
+void TestMaintenanceEngine::parseTrimCapableMountsSkipsHddAndDeduplicatesBindMounts()
+{
+    const QString lsblkJson = QStringLiteral(R"({
+        "blockdevices": [
+            {
+                "name": "nvme0n1",
+                "fstype": null,
+                "disc-max": 2199023255040,
+                "ro": false,
+                "children": [
+                    {
+                        "name": "nvme0n1p1",
+                        "mountpoints": ["/boot/efi"],
+                        "fstype": "vfat",
+                        "disc-max": 2199023255040,
+                        "ro": false
+                    },
+                    {
+                        "name": "nvme0n1p2",
+                        "mountpoints": ["/var/lib/docker/overlay", "/", "/etc", "/home/nity"],
+                        "fstype": "ext4",
+                        "disc-max": 2199023255040,
+                        "ro": false
+                    },
+                    {
+                        "name": "nvme0n1p3",
+                        "mountpoints": ["/home"],
+                        "fstype": "btrfs",
+                        "disc-max": 2199023255040,
+                        "ro": false
+                    },
+                    {
+                        "name": "nvme0n1p4",
+                        "mountpoints": ["/mnt/readonly"],
+                        "fstype": "ext4",
+                        "disc-max": 2199023255040,
+                        "ro": true
+                    }
+                ]
+            },
+            {
+                "name": "sda1",
+                "mountpoints": ["/mnt/hdd"],
+                "fstype": "ext4",
+                "disc-max": 0,
+                "ro": false
+            }
+        ]
+    })");
+
+    const QStringList mounts = MaintenanceEngine::parseTrimCapableMounts(lsblkJson);
+    QCOMPARE(mounts, (QStringList{QStringLiteral("/"), QStringLiteral("/boot/efi"), QStringLiteral("/home")}));
+}
+
+void TestMaintenanceEngine::collectFirefoxFamilySqliteDbsSkipsRunningAndLocked()
+{
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString home = tmp.path();
+
+    auto writeFile = [](const QString &path, int bytes) {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile f(path);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QByteArray(bytes, 'q'));
+    };
+
+    // Closed clean LibreWolf profile -> MUST be collected
+    const QString cleanDb = home + QStringLiteral("/.librewolf/p1.default/places.sqlite");
+    writeFile(cleanDb, 512 * 1024);
+
+    // Profile with active WAL file -> MUST be skipped
+    const QString walDb = home + QStringLiteral("/.librewolf/p1.default/favicons.sqlite");
+    writeFile(walDb, 512 * 1024);
+    writeFile(walDb + QStringLiteral("-wal"), 4096);
+
+    // Locked profile -> MUST be skipped
+    const QString lockedDb = home + QStringLiteral("/.librewolf/p2.locked/places.sqlite");
+    writeFile(lockedDb, 512 * 1024);
+    writeFile(home + QStringLiteral("/.librewolf/p2.locked/lock"), 1);
+
+    // Running Firefox -> MUST be skipped & reported
+    const QString ffDb = home + QStringLiteral("/.mozilla/firefox/ff.default/places.sqlite");
+    writeFile(ffDb, 512 * 1024);
+
+    QStringList skipped;
+    const QStringList dbs = MaintenanceEngine::collectFirefoxFamilySqliteDbs(
+        home, {QStringLiteral("firefox")}, {QStringLiteral("/usr/lib/firefox/firefox")}, &skipped);
+    QCOMPARE(dbs, QStringList{cleanDb});
+    QCOMPARE(skipped, QStringList{QStringLiteral("Firefox")});
 }
 
 QTEST_MAIN(TestMaintenanceEngine)

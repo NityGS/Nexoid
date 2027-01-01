@@ -306,6 +306,9 @@ void MainWindow::buildUi()
     });
 
     setCentralWidget(central);
+
+    m_windowLoadingOverlay = new LoadingOverlay(this);
+    beginWindowLoading(QStringLiteral("rescan"), tr("Analyzing installed applications…"));
 }
 
 QWidget *MainWindow::buildBrandHeader()
@@ -401,24 +404,6 @@ QWidget *MainWindow::buildBrandHeader()
 
     brandLayout->addLayout(titleColumn, 1);
 
-    m_scanStatusLabel = new QLabel(tr("Analyzing & refreshing…"), brandHeader);
-    QFont scanPillFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-    scanPillFont.setPointSize(9);
-    m_scanStatusLabel->setFont(scanPillFont);
-    m_scanStatusLabel->setAlignment(Qt::AlignCenter);
-    m_scanStatusLabel->setStyleSheet(
-        QStringLiteral("background-color: rgba(%1, %2, %3, 38);"
-                       " color: %4;"
-                       " border: 1px solid rgba(%1, %2, %3, 145);"
-                       " padding: 2px 8px;"
-                       " border-radius: 5px;")
-            .arg(m_infoColor.red())
-            .arg(m_infoColor.green())
-            .arg(m_infoColor.blue())
-            .arg(m_infoColor.name()));
-    m_scanStatusLabel->hide();
-    brandLayout->addWidget(m_scanStatusLabel, 0, Qt::AlignVCenter);
-
     m_rescanButton = new QPushButton(QIcon::fromTheme(QStringLiteral("view-refresh")),
                                      tr("Analyze && Refresh"),
                                      brandHeader);
@@ -508,7 +493,7 @@ QWidget *MainWindow::buildLeftPanel()
     m_appsTitleLabel->raise();
 
     auto *appsLayout = new QVBoxLayout(m_appsBox);
-    appsLayout->setContentsMargins(10, 10, 10, 10);
+    appsLayout->setContentsMargins(10, 12, 10, 10);
     appsLayout->setSpacing(6);
 
     auto *filterRow = new QHBoxLayout();
@@ -767,18 +752,14 @@ QWidget *MainWindow::buildOverviewPage()
     m_emptySubtitle->setAlignment(Qt::AlignCenter);
     m_emptySubtitle->setWordWrap(true);
     m_emptySubtitle->setTextFormat(Qt::PlainText);
-    constexpr int kEmptyTextWidth = 460;
-    m_emptySubtitle->setFixedWidth(kEmptyTextWidth);
-    const int wrappedH = m_emptySubtitle->heightForWidth(kEmptyTextWidth);
-    if (wrappedH > 0) {
-        m_emptySubtitle->setMinimumHeight(wrappedH);
-    }
+    m_emptySubtitle->setMaximumWidth(560);
+    m_emptySubtitle->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     applyMutedPalette(m_emptySubtitle);
 
     auto *emptyTextRow = new QHBoxLayout();
     emptyTextRow->setContentsMargins(0, 0, 0, 0);
     emptyTextRow->addStretch(1);
-    emptyTextRow->addWidget(m_emptySubtitle);
+    emptyTextRow->addWidget(m_emptySubtitle, 100);
     emptyTextRow->addStretch(1);
     emptyLayout->addLayout(emptyTextRow);
     emptyLayout->addStretch(1);
@@ -917,8 +898,9 @@ QWidget *MainWindow::buildOverviewPage()
     actionRow->setSpacing(6);
 
     m_showFolderButton = new QPushButton(QIcon::fromTheme(QStringLiteral("folder-open")),
-                                         tr("Show in Folder"),
+                                         tr("Open Folder"),
                                          page);
+    m_showFolderButton->setMinimumHeight(30);
     m_showFolderButton->setToolTip(tr("Reveal the selected path in Dolphin"));
     m_showFolderButton->setEnabled(false);
     connect(m_showFolderButton, &QPushButton::clicked, this, &MainWindow::onShowInFolder);
@@ -928,6 +910,7 @@ QWidget *MainWindow::buildOverviewPage()
         ? tr("Open File")
         : tr("Open in %1").arg(m_textEditorName);
     m_openFileButton = new QPushButton(m_textEditorIcon, openFileLabel, page);
+    m_openFileButton->setMinimumHeight(30);
     m_openFileButton->setToolTip(
         m_textEditorName.isEmpty()
             ? tr("Open this text file in the default text editor")
@@ -939,6 +922,7 @@ QWidget *MainWindow::buildOverviewPage()
     m_safeDefaultsButton = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-undo")),
                                            tr("Safe Defaults"),
                                            page);
+    m_safeDefaultsButton->setMinimumHeight(30);
     m_safeDefaultsButton->setToolTip(tr("Select Config, Cache, and State only (uncheck Data and Flatpak Override)"));
     m_safeDefaultsButton->setEnabled(false);
     connect(m_safeDefaultsButton, &QPushButton::clicked, this, &MainWindow::onSelectSafeDefaults);
@@ -947,6 +931,7 @@ QWidget *MainWindow::buildOverviewPage()
     m_copyPathButton = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-copy")),
                                        tr("Copy Path"),
                                        page);
+    m_copyPathButton->setMinimumHeight(30);
     m_copyPathButton->setToolTip(tr("Copy the selected full path to the clipboard"));
     m_copyPathButton->setEnabled(false);
     connect(m_copyPathButton, &QPushButton::clicked, this, &MainWindow::onCopyPath);
@@ -955,9 +940,9 @@ QWidget *MainWindow::buildOverviewPage()
     actionRow->addStretch(1);
 
     m_openBinaryButton = new QPushButton(QIcon::fromTheme(QStringLiteral("application-x-executable")),
-                                         tr("Binary Location"),
+                                         tr("Binary Folder"),
                                          page);
-    m_openBinaryButton->setMinimumHeight(32);
+    m_openBinaryButton->setMinimumHeight(30);
     m_openBinaryButton->setToolTip(tr("Open the directory containing this application's binary in Dolphin"));
     m_openBinaryButton->setEnabled(false);
     connect(m_openBinaryButton, &QPushButton::clicked, this, &MainWindow::onOpenBinaryLocation);
@@ -966,7 +951,7 @@ QWidget *MainWindow::buildOverviewPage()
     m_updateAppImageOverviewButton = new QPushButton(QIcon::fromTheme(QStringLiteral("view-refresh")),
                                                      tr("Update AppImage…"),
                                                      page);
-    m_updateAppImageOverviewButton->setMinimumHeight(32);
+    m_updateAppImageOverviewButton->setMinimumHeight(30);
     m_updateAppImageOverviewButton->setToolTip(
         tr("Replace this installed AppImage with a newer file and update its desktop entry while keeping its configs and data"));
     m_updateAppImageOverviewButton->hide();
@@ -976,7 +961,7 @@ QWidget *MainWindow::buildOverviewPage()
     m_resetButton = new QPushButton(QIcon::fromTheme(QStringLiteral("user-trash")),
                                     tr("Reset Selected"),
                                     page);
-    m_resetButton->setMinimumHeight(32);
+    m_resetButton->setMinimumHeight(30);
     m_resetButton->setEnabled(false);
     m_resetButton->setToolTip(tr("Remove the checked items to reset this application to default settings"));
     connect(m_resetButton, &QPushButton::clicked, this, &MainWindow::onResetClicked);
@@ -986,7 +971,7 @@ QWidget *MainWindow::buildOverviewPage()
                                         tr("Uninstall App"),
                                         page);
     m_uninstallButton->setObjectName(QStringLiteral("uninstallButton"));
-    m_uninstallButton->setMinimumHeight(32);
+    m_uninstallButton->setMinimumHeight(30);
     m_uninstallButton->setEnabled(false);
     const QColor redCol = m_critColor;
     const QString redText = dark ? QStringLiteral("#ff7b86") : QStringLiteral("#b51f2d");
@@ -1085,8 +1070,7 @@ QWidget *MainWindow::buildOrphansPage()
     metaCol->addLayout(topRow);
 
     m_orphanSubtitleLabel = new QLabel(
-        tr("Leftover folders and config files whose app, Flatpak, XBPS package, or binary is no longer installed. "
-           "Items are unchecked by default for safety."),
+        tr("Leftover configs, caches, and folders from uninstalled apps — unchecked by default for safety."),
         statusCard);
     QFont subFont = m_orphanSubtitleLabel->font();
     subFont.setPointSizeF(qMax(8.5, subFont.pointSizeF() - 0.5));
@@ -1135,18 +1119,14 @@ QWidget *MainWindow::buildOrphansPage()
     m_orphanEmptySub->setAlignment(Qt::AlignCenter);
     m_orphanEmptySub->setWordWrap(true);
     m_orphanEmptySub->setTextFormat(Qt::PlainText);
-    constexpr int kOrphanEmptyW = 460;
-    m_orphanEmptySub->setFixedWidth(kOrphanEmptyW);
-    const int wrappedH = m_orphanEmptySub->heightForWidth(kOrphanEmptyW);
-    if (wrappedH > 0) {
-        m_orphanEmptySub->setMinimumHeight(wrappedH);
-    }
+    m_orphanEmptySub->setMaximumWidth(560);
+    m_orphanEmptySub->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     applyMutedPalette(m_orphanEmptySub);
 
     auto *emptyRow = new QHBoxLayout();
     emptyRow->setContentsMargins(0, 0, 0, 0);
     emptyRow->addStretch(1);
-    emptyRow->addWidget(m_orphanEmptySub);
+    emptyRow->addWidget(m_orphanEmptySub, 100);
     emptyRow->addStretch(1);
     emptyLayout->addLayout(emptyRow);
     emptyLayout->addStretch(1);
@@ -1284,6 +1264,7 @@ QWidget *MainWindow::buildOrphansPage()
     m_selectSafeOrphansButton = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-select-all")),
                                                 tr("Select Safe Orphans"),
                                                 page);
+    m_selectSafeOrphansButton->setMinimumHeight(30);
     m_selectSafeOrphansButton->setToolTip(
         tr("Check all real orphan leftovers while skipping KDE plasma-browser-integration stubs"));
     connect(m_selectSafeOrphansButton, &QPushButton::clicked, this, &MainWindow::onSelectSafeOrphans);
@@ -1292,6 +1273,7 @@ QWidget *MainWindow::buildOrphansPage()
     m_clearOrphansButton = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-select-none")),
                                            tr("Clear Selection"),
                                            page);
+    m_clearOrphansButton->setMinimumHeight(30);
     m_clearOrphansButton->setToolTip(tr("Uncheck all orphan items"));
     connect(m_clearOrphansButton, &QPushButton::clicked, this, &MainWindow::onClearOrphanSelection);
     actionRow->addWidget(m_clearOrphansButton);
@@ -1299,6 +1281,7 @@ QWidget *MainWindow::buildOrphansPage()
     m_orphanOpenButton = new QPushButton(QIcon::fromTheme(QStringLiteral("folder-open")),
                                          tr("Open Folder"),
                                          page);
+    m_orphanOpenButton->setMinimumHeight(30);
     m_orphanOpenButton->setEnabled(false);
     connect(m_orphanOpenButton, &QPushButton::clicked, this, &MainWindow::onOrphanShowInFolder);
     actionRow->addWidget(m_orphanOpenButton);
@@ -1307,6 +1290,7 @@ QWidget *MainWindow::buildOrphansPage()
         ? tr("Open File")
         : tr("Open in %1").arg(m_textEditorName);
     m_orphanOpenFileButton = new QPushButton(m_textEditorIcon, openFileLabel, page);
+    m_orphanOpenFileButton->setMinimumHeight(30);
     m_orphanOpenFileButton->setToolTip(
         m_textEditorName.isEmpty()
             ? tr("Open this text file in the default text editor")
@@ -1318,22 +1302,23 @@ QWidget *MainWindow::buildOrphansPage()
     m_orphanCopyButton = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-copy")),
                                          tr("Copy Path"),
                                          page);
+    m_orphanCopyButton->setMinimumHeight(30);
     m_orphanCopyButton->setEnabled(false);
     connect(m_orphanCopyButton, &QPushButton::clicked, this, &MainWindow::onOrphanCopyPath);
     actionRow->addWidget(m_orphanCopyButton);
 
     actionRow->addStretch(1);
 
-    m_orphanDeletePermanent = new QCheckBox(tr("Delete permanently (skip Trash)"), page);
+    m_orphanDeletePermanent = new QCheckBox(tr("Delete permanently"), page);
     m_orphanDeletePermanent->setToolTip(
         tr("Permanently remove selected orphans instead of moving them to Trash. Synced with Options; enable \"Always delete permanently\" in Settings to keep it active on every launch."));
     connect(m_orphanDeletePermanent, &QCheckBox::toggled, this, &MainWindow::onPermanentDeleteToggled);
     actionRow->addWidget(m_orphanDeletePermanent, 0, Qt::AlignVCenter);
 
     m_cleanOrphansButton = new QPushButton(QIcon::fromTheme(QStringLiteral("user-trash")),
-                                           tr("Move Orphans to Trash"),
+                                           tr("Move to Trash"),
                                            page);
-    m_cleanOrphansButton->setMinimumHeight(32);
+    m_cleanOrphansButton->setMinimumHeight(30);
     m_cleanOrphansButton->setEnabled(false);
     connect(m_cleanOrphansButton, &QPushButton::clicked, this, &MainWindow::onCleanOrphansClicked);
     actionRow->addWidget(m_cleanOrphansButton);
@@ -1635,6 +1620,84 @@ QWidget *MainWindow::buildXbpsInstallerPage()
     m_xbpsDetailsCard->hide();
     layout->addWidget(m_xbpsDetailsCard);
 
+    // ---- Live XBPS operation progress card (hidden while idle) ----
+    m_xbpsProgressCard = new QFrame(page);
+    m_xbpsProgressCard->setObjectName(QStringLiteral("xbpsProgressCard"));
+    m_xbpsProgressCard->setStyleSheet(
+        QStringLiteral("QFrame#xbpsProgressCard {"
+                       " background-color: %1;"
+                       " border: 1px solid %2;"
+                       " border-radius: 6px; }")
+            .arg(stripBg, borderCol));
+    auto *progOuter = new QVBoxLayout(m_xbpsProgressCard);
+    progOuter->setContentsMargins(12, 8, 12, 8);
+    progOuter->setSpacing(6);
+
+    auto *progTopRow = new QHBoxLayout();
+    progTopRow->setContentsMargins(0, 0, 0, 0);
+    progTopRow->setSpacing(8);
+
+    m_xbpsProgressPhaseLabel = new QLabel(m_xbpsProgressCard);
+    QFont phaseFont = pillFont;
+    phaseFont.setBold(true);
+    m_xbpsProgressPhaseLabel->setFont(phaseFont);
+    m_xbpsProgressPhaseLabel->setAlignment(Qt::AlignCenter);
+    m_xbpsProgressPhaseLabel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    progTopRow->addWidget(m_xbpsProgressPhaseLabel, 0, Qt::AlignVCenter);
+
+    m_xbpsProgressStatusLabel = new QLabel(m_xbpsProgressCard);
+    m_xbpsProgressStatusLabel->setFont(subFont);
+    m_xbpsProgressStatusLabel->setStyleSheet(
+        QStringLiteral("color: %1; background: transparent;").arg(m_normalColor.name()));
+    m_xbpsProgressStatusLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    progTopRow->addWidget(m_xbpsProgressStatusLabel, 1, Qt::AlignVCenter);
+
+    m_xbpsProgressMetaLabel = new QLabel(m_xbpsProgressCard);
+    m_xbpsProgressMetaLabel->setFont(pillFont);
+    m_xbpsProgressMetaLabel->setStyleSheet(
+        QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
+    m_xbpsProgressMetaLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_xbpsProgressMetaLabel->hide();
+    progTopRow->addWidget(m_xbpsProgressMetaLabel, 0, Qt::AlignVCenter);
+
+    progOuter->addLayout(progTopRow);
+
+    auto *progBarRow = new QHBoxLayout();
+    progBarRow->setContentsMargins(0, 0, 0, 0);
+    progBarRow->setSpacing(10);
+
+    m_xbpsProgressBar = new QProgressBar(m_xbpsProgressCard);
+    m_xbpsProgressBar->setObjectName(QStringLiteral("xbpsProgressBar"));
+    m_xbpsProgressBar->setRange(0, 100);
+    m_xbpsProgressBar->setValue(0);
+    m_xbpsProgressBar->setTextVisible(false);
+    m_xbpsProgressBar->setFixedHeight(8);
+    const QString progTrackBg = dark ? QStringLiteral("#1b1e20") : QStringLiteral("#e3e7ec");
+    m_xbpsProgressBar->setStyleSheet(
+        QStringLiteral("QProgressBar#xbpsProgressBar {"
+                       " background-color: %1;"
+                       " border: 1px solid %2;"
+                       " border-radius: 4px;"
+                       "}"
+                       "QProgressBar#xbpsProgressBar::chunk {"
+                       " background-color: %3;"
+                       " border-radius: 3px;"
+                       "}")
+            .arg(progTrackBg, borderCol, xbpsAccent.name()));
+    progBarRow->addWidget(m_xbpsProgressBar, 1, Qt::AlignVCenter);
+
+    m_xbpsProgressPctLabel = new QLabel(QStringLiteral("0%"), m_xbpsProgressCard);
+    m_xbpsProgressPctLabel->setFont(phaseFont);
+    m_xbpsProgressPctLabel->setStyleSheet(
+        QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
+    m_xbpsProgressPctLabel->setMinimumWidth(40);
+    m_xbpsProgressPctLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    progBarRow->addWidget(m_xbpsProgressPctLabel, 0, Qt::AlignVCenter);
+
+    progOuter->addLayout(progBarRow);
+    m_xbpsProgressCard->hide();
+    layout->addWidget(m_xbpsProgressCard);
+
     // ---- Action bar ----
     auto *actionRow = new QHBoxLayout();
     actionRow->setContentsMargins(0, 0, 0, 0);
@@ -1798,6 +1861,17 @@ QWidget *MainWindow::buildServicesPage()
                 appendStructuredLog(lvl, category, message);
             });
 
+    connect(m_servicesPanel,
+            &RunitServicesPanel::loadingStateChanged,
+            this,
+            [this](bool active, const QString &subtitle) {
+                if (active) {
+                    beginWindowLoading(QStringLiteral("services"), subtitle);
+                } else {
+                    endWindowLoading(QStringLiteral("services"));
+                }
+            });
+
     return m_servicesPanel;
 }
 
@@ -1835,6 +1909,17 @@ QWidget *MainWindow::buildMaintenancePage()
                 const bool ok = promptSudoPasswordForAction(actionDesc, passwordOut);
                 if (acceptedOut) {
                     *acceptedOut = ok;
+                }
+            });
+
+    connect(m_maintenancePanel,
+            &MaintenancePanel::loadingStateChanged,
+            this,
+            [this](bool active, const QString &subtitle) {
+                if (active) {
+                    beginWindowLoading(QStringLiteral("maintenance"), subtitle);
+                } else {
+                    endWindowLoading(QStringLiteral("maintenance"));
                 }
             });
 
@@ -2594,9 +2679,6 @@ void MainWindow::retranslateUi()
     if (m_brandSubtitleLabel) {
         m_brandSubtitleLabel->setText(tr("Multi-purpose tool for Void Linux with KDE Plasma"));
     }
-    if (m_scanStatusLabel) {
-        m_scanStatusLabel->setText(tr("Analyzing & refreshing…"));
-    }
     if (m_rescanButton) {
         m_rescanButton->setText(tr("Analyze && Refresh"));
         m_rescanButton->setToolTip(
@@ -2715,7 +2797,7 @@ void MainWindow::retranslateUi()
         m_copyPathButton->setToolTip(tr("Copy the selected full path to the clipboard"));
     }
     if (m_openBinaryButton) {
-        m_openBinaryButton->setText(tr("Binary Location"));
+        m_openBinaryButton->setText(tr("Binary Folder"));
         m_openBinaryButton->setToolTip(
             tr("Open the directory containing this application's binary in Dolphin"));
     }
@@ -2734,8 +2816,7 @@ void MainWindow::retranslateUi()
 
     if (m_orphanSubtitleLabel) {
         m_orphanSubtitleLabel->setText(
-            tr("Leftover folders and config files whose app, Flatpak, XBPS package, or binary is no longer installed. "
-               "Items are unchecked by default for safety."));
+            tr("Leftover configs, caches, and folders from uninstalled apps — unchecked by default for safety."));
     }
     if (m_orphanEmptyTitle) {
         m_orphanEmptyTitle->setText(tr("No orphan leftovers detected"));
@@ -2743,10 +2824,6 @@ void MainWindow::retranslateUi()
     if (m_orphanEmptySub) {
         m_orphanEmptySub->setText(
             tr("Every config, cache, state, and Flatpak folder in your home directory belongs to an installed app or core desktop component."));
-        const int wrappedH = m_orphanEmptySub->heightForWidth(m_orphanEmptySub->width());
-        if (wrappedH > 0) {
-            m_orphanEmptySub->setMinimumHeight(wrappedH);
-        }
     }
     if (m_orphansTree) {
         m_orphansTree->setHeaderLabels({tr("Location"), tr("Type"), tr("Size"), tr("Contents & Reason")});
@@ -2772,7 +2849,7 @@ void MainWindow::retranslateUi()
         m_orphanCopyButton->setText(tr("Copy Path"));
     }
     if (m_orphanDeletePermanent) {
-        m_orphanDeletePermanent->setText(tr("Delete permanently (skip Trash)"));
+        m_orphanDeletePermanent->setText(tr("Delete permanently"));
     }
     syncPermanentDeleteLock();
 
@@ -2835,7 +2912,7 @@ void MainWindow::retranslateUi()
 
     if (m_appImageSubtitleLabel) {
         m_appImageSubtitleLabel->setText(
-            tr("Install AppImages into dedicated folders under %1/<app>/ with desktop entries and isolated config, data, cache, and state directories. Drop an .AppImage here or click Install AppImage.")
+            tr("Install AppImages into %1/<app>/ with isolated configs and desktop entries — drop an .AppImage here or click Install.")
                 .arg(m_appImageManager.rootDir()));
     }
     if (m_appImageSearchEdit) {
@@ -2846,12 +2923,8 @@ void MainWindow::retranslateUi()
     }
     if (m_appImageEmptySub) {
         m_appImageEmptySub->setText(
-            tr("Install any .AppImage into %1/<app>/ to register it as a visible desktop application with its own isolated config, data, cache, and state folders.")
+            tr("Install any .AppImage into %1/<app>/ as a desktop app with its own isolated config, cache, state, and data folders.")
                 .arg(m_appImageManager.rootDir()));
-        const int wrappedH = m_appImageEmptySub->heightForWidth(m_appImageEmptySub->width());
-        if (wrappedH > 0) {
-            m_appImageEmptySub->setMinimumHeight(wrappedH);
-        }
     }
     if (m_appImageEmptyInstallButton) {
         m_appImageEmptyInstallButton->setText(tr("Install AppImage…"));
@@ -2993,11 +3066,28 @@ void MainWindow::retranslateUi()
     }
 
     // Refresh live views so dynamic labels, categories, and button captions update immediately.
-    const QString keepId = currentApp() ? currentApp()->desktopId : QString();
-    const QString keepSlug = currentInstalledAppImage() ? currentInstalledAppImage()->slug : QString();
-    rebuildAppList(keepId);
-    populateOrphansTab();
-    populateAppImagesTab(keepSlug);
+    const bool rescanPending = m_windowLoadingMessages.contains(QStringLiteral("rescan"));
+    if (!rescanPending) {
+        const QString keepId = currentApp() ? currentApp()->desktopId : QString();
+        const QString keepSlug = currentInstalledAppImage() ? currentInstalledAppImage()->slug : QString();
+        rebuildAppList(keepId);
+        populateOrphansTab();
+        populateAppImagesTab(keepSlug);
+    } else if (m_orphanTitleLabel) {
+        m_orphanTitleLabel->setText(tr("Scanning for orphan leftovers…"));
+        styleDynamicTitlePill(m_orphanTitlePill, m_orphanTitleLabel, m_infoColor);
+    }
+    if (m_windowLoadingOverlay && m_windowLoadingOverlay->isLoading() && !m_windowLoadingOrder.isEmpty()) {
+        const QString &activeKey = m_windowLoadingOrder.last();
+        if (activeKey == QLatin1String("rescan")) {
+            m_windowLoadingMessages.insert(activeKey, tr("Analyzing installed applications…"));
+        } else if (activeKey == QLatin1String("xbps_catalog")) {
+            m_windowLoadingMessages.insert(activeKey, tr("Reading configured XBPS repositories from this host…"));
+        } else if (activeKey == QLatin1String("kde_refresh")) {
+            m_windowLoadingMessages.insert(activeKey, tr("Refreshing KDE Plasma desktop…"));
+        }
+        m_windowLoadingOverlay->setMessage(tr("Loading…"), m_windowLoadingMessages.value(activeKey));
+    }
     updatePathActionButtons();
     updateOrphanActionButtons();
     updateXbpsSummary();
@@ -3006,6 +3096,9 @@ void MainWindow::retranslateUi()
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    if (m_windowLoadingOverlay) {
+        m_windowLoadingOverlay->stopLoading(true);
+    }
     for (KNotification *notif : findChildren<KNotification *>(QString(), Qt::FindDirectChildrenOnly)) {
         if (notif) {
             notif->close();
@@ -3080,41 +3173,6 @@ void MainWindow::updateAutoRefreshTimer()
     m_autoRefreshTimer->start(m_autoRefreshIntervalSec * 1000);
 }
 
-void MainWindow::setScanStatusActive(bool active)
-{
-    if (!m_scanStatusLabel) {
-        return;
-    }
-    if (active) {
-        m_scanStatusLabel->setText(tr("Analyzing & refreshing…"));
-        m_scanStatusLabel->show();
-        m_scanStartTimer.restart();
-        if (isVisible()) {
-            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 50);
-        }
-    } else {
-        m_scanStatusLabel->hide();
-    }
-}
-
-void MainWindow::finishScanStatus(quint64 generation)
-{
-    if (generation != m_scanGeneration) {
-        return;
-    }
-    const qint64 elapsed = m_scanStartTimer.isValid() ? m_scanStartTimer.elapsed() : 500;
-    const qint64 remaining = qMax<qint64>(0, 450 - elapsed);
-    if (remaining == 0) {
-        setScanStatusActive(false);
-    } else {
-        QTimer::singleShot(static_cast<int>(remaining), this, [this, generation] {
-            if (generation == m_scanGeneration) {
-                setScanStatusActive(false);
-            }
-        });
-    }
-}
-
 void MainWindow::stopRescanWorker()
 {
     ++m_rescanGeneration;
@@ -3129,6 +3187,51 @@ void MainWindow::stopRescanWorker()
     }
 }
 
+void MainWindow::beginWindowLoading(const QString &key, const QString &subtitle)
+{
+    if (key.isEmpty()) {
+        return;
+    }
+    if (!m_windowLoadingOrder.contains(key)) {
+        m_windowLoadingOrder.append(key);
+    }
+    m_windowLoadingMessages.insert(key, subtitle);
+    if (m_windowLoadingOverlay) {
+        m_windowLoadingOverlay->startLoading(tr("Loading…"), subtitle);
+    }
+}
+
+void MainWindow::endWindowLoading(const QString &key)
+{
+    if (key.isEmpty()) {
+        return;
+    }
+    m_windowLoadingOrder.removeAll(key);
+    m_windowLoadingMessages.remove(key);
+    if (!m_windowLoadingOverlay) {
+        return;
+    }
+    if (m_windowLoadingOrder.isEmpty()) {
+        m_windowLoadingOverlay->stopLoading();
+        if (m_pendingRescanCompleteBanner) {
+            m_pendingRescanCompleteBanner = false;
+            int totalLocations = 0;
+            for (const DesktopAppInfo &a : m_apps) {
+                totalLocations += a.paths.size();
+            }
+            showMessage(KMessageWidget::Information,
+                        tr("Live analysis complete: %1 apps (%2 locations) and %3 orphan leftovers detected.")
+                            .arg(m_apps.size())
+                            .arg(totalLocations)
+                            .arg(m_orphans.size()),
+                        true);
+        }
+    } else {
+        const QString &activeKey = m_windowLoadingOrder.last();
+        m_windowLoadingOverlay->setMessage(tr("Loading…"), m_windowLoadingMessages.value(activeKey));
+    }
+}
+
 void MainWindow::rescanAll(const QString &preserveDesktopId, bool fromLiveWatcher)
 {
     if (m_autoRefreshTimer) {
@@ -3137,7 +3240,13 @@ void MainWindow::rescanAll(const QString &preserveDesktopId, bool fromLiveWatche
     stopRescanWorker();
     stopSizeWorker();
     m_iconCache.clear();
-    setScanStatusActive(true);
+    if (!fromLiveWatcher) {
+        if (m_orphanTitleLabel) {
+            m_orphanTitleLabel->setText(tr("Scanning for orphan leftovers…"));
+            styleDynamicTitlePill(m_orphanTitlePill, m_orphanTitleLabel, m_infoColor);
+        }
+        beginWindowLoading(QStringLiteral("rescan"), tr("Analyzing installed applications…"));
+    }
 
     const quint64 rescanGen = ++m_rescanGeneration;
     auto cancelFlag = std::make_shared<std::atomic_bool>(false);
@@ -3291,6 +3400,7 @@ void MainWindow::rescanAll(const QString &preserveDesktopId, bool fromLiveWatche
                 guard->rebuildAppList(preserveDesktopId);
                 guard->populateOrphansTab();
                 guard->populateAppImagesTab(keepAppImageSlug);
+                guard->endWindowLoading(QStringLiteral("rescan"));
                 guard->backfillMissingAppImageTranslations();
                 guard->startSizeWorker();
 
@@ -3382,7 +3492,6 @@ void MainWindow::startSizeWorker()
     }
 
     if (jobs.isEmpty() && orphanPaths.isEmpty() && appImageRoots.isEmpty()) {
-        finishScanStatus(gen);
         return;
     }
 
@@ -3451,7 +3560,7 @@ void MainWindow::startSizeWorker()
                         QString sub = statsText;
                         const QString localizedCmt = localizedDesktopComment(app, m_language);
                         if (!localizedCmt.isEmpty()) {
-                            sub += QStringLiteral("  ·  ") + localizedCmt;
+                            sub += QStringLiteral(" · ") + localizedCmt;
                         }
                         m_appSubtitleLabel->setText(sub);
 
@@ -3585,13 +3694,6 @@ void MainWindow::startSizeWorker()
                     updateAppImageSummary();
                     updateAppImageActionButtons();
                 },
-                Qt::QueuedConnection);
-        }
-
-        if (!cancelFlag->load(std::memory_order_relaxed)) {
-            QMetaObject::invokeMethod(
-                this,
-                [this, gen]() { finishScanStatus(gen); },
                 Qt::QueuedConnection);
         }
     });
@@ -3744,6 +3846,7 @@ const DesktopAppInfo *MainWindow::currentApp() const
 
 void MainWindow::onRescanClicked()
 {
+    m_pendingRescanCompleteBanner = true;
     const QString keepId = currentApp() ? currentApp()->desktopId : QString();
     rescanAll(keepId, false);
     if (m_xbpsCatalogLoaded) {
@@ -3752,16 +3855,6 @@ void MainWindow::onRescanClicked()
     if (m_servicesPanel) {
         m_servicesPanel->refreshIfLoaded();
     }
-    int totalLocations = 0;
-    for (const DesktopAppInfo &a : m_apps) {
-        totalLocations += a.paths.size();
-    }
-    showMessage(KMessageWidget::Information,
-                tr("Live analysis complete: %1 apps (%2 locations) and %3 orphan leftovers detected.")
-                    .arg(m_apps.size())
-                    .arg(totalLocations)
-                    .arg(m_orphans.size()),
-                true);
 }
 
 void MainWindow::onFilterChanged()
@@ -3819,7 +3912,7 @@ void MainWindow::populateSelectedApp()
     QString subtitle = statsText;
     const QString localizedCmt = localizedDesktopComment(*app, m_language);
     if (!localizedCmt.isEmpty()) {
-        subtitle += QStringLiteral("  ·  ") + localizedCmt;
+        subtitle += QStringLiteral(" · ") + localizedCmt;
     }
     m_appSubtitleLabel->setText(subtitle);
 
@@ -3955,7 +4048,7 @@ void MainWindow::populateSelectedApp()
             : tr("%1 (%2 match)").arg(categoryLabel(p.category), confidenceLabel(p.confidence));
         if (!p.contentSummary.isEmpty()) {
             contentsText = !p.note.isEmpty()
-                ? QStringLiteral("%1  ·  %2").arg(p.contentSummary, p.note)
+                ? QStringLiteral("%1 · %2").arg(p.contentSummary, p.note)
                 : p.contentSummary;
         }
         ti->setText(3, contentsText);
@@ -4072,7 +4165,7 @@ void MainWindow::updateSelectionSummary()
     if (!app || selected.isEmpty()) {
         setPillStyle(m_selectedSummaryLabel, m_mutedColor);
         m_selectedSummaryLabel->setText(tr("0 items selected"));
-        m_resetButton->setText(permanent ? tr("Delete Selected Permanently") : tr("Move Selected to Trash"));
+        m_resetButton->setText(permanent ? tr("Delete Permanently") : tr("Move to Trash"));
         m_resetButton->setEnabled(false);
         return;
     }
@@ -4754,7 +4847,7 @@ bool MainWindow::confirmUninstallDialog(const DesktopAppInfo &app,
         preferredContentW = qMax(preferredContentW, boldFm.horizontalAdvance(runWarnText) + 4);
     }
 
-    const QString descText = tr("Source: %1  ·  %2")
+    const QString descText = tr("Source: %1 · %2")
                                  .arg(originLabel(app.origin),
                                       app.origin == AppOrigin::Flatpak
                                           ? app.flatpakId
@@ -5476,7 +5569,7 @@ void MainWindow::updateLogSummaryUi()
             .arg(total)
             .arg(total == 1 ? tr("entry") : tr("entries")));
     m_logSubtitleLabel->setText(
-        tr("Started at %1 · Nexoid v%2 · Tracks scans, backups, resets, uninstalls, XBPS security audits, and updates.")
+        tr("Started at %1 · Nexoid v%2 · Tracks scans, cleanups, XBPS, services, and updates.")
             .arg(m_sessionStartTime.isValid()
                      ? m_sessionStartTime.toString(QStringLiteral("HH:mm:ss"))
                      : QTime::currentTime().toString(QStringLiteral("HH:mm:ss")),
@@ -5666,9 +5759,9 @@ void MainWindow::populateOrphansTab()
 
         QString desc = o.reason;
         if (!o.contentSummary.isEmpty()) {
-            desc = QStringLiteral("%1  ·  %2").arg(o.contentSummary, o.reason);
+            desc = QStringLiteral("%1 · %2").arg(o.contentSummary, o.reason);
         } else if (!o.note.isEmpty()) {
-            desc = QStringLiteral("%1  ·  %2").arg(o.note, o.reason);
+            desc = QStringLiteral("%1 · %2").arg(o.note, o.reason);
         }
         ti->setText(3, desc);
         ti->setToolTip(3, desc);
@@ -5809,7 +5902,7 @@ void MainWindow::updateOrphanSelectionSummary()
     if (selected.isEmpty()) {
         setPillStyle(m_orphanSelectedLabel, m_mutedColor);
         m_orphanSelectedLabel->setText(tr("0 selected"));
-        m_cleanOrphansButton->setText(permanent ? tr("Delete Orphans Permanently") : tr("Move Orphans to Trash"));
+        m_cleanOrphansButton->setText(permanent ? tr("Delete Permanently") : tr("Move to Trash"));
         m_cleanOrphansButton->setEnabled(false);
         return;
     }
@@ -5818,8 +5911,8 @@ void MainWindow::updateOrphanSelectionSummary()
     setPillStyle(m_orphanSelectedLabel, m_normalColor);
     m_orphanSelectedLabel->setText(tr("%1 selected · %2").arg(selected.size()).arg(sizeStr));
     m_cleanOrphansButton->setText(
-        permanent ? tr("Delete Orphans Permanently (%1)").arg(sizeStr)
-                  : tr("Move Orphans to Trash (%1)").arg(sizeStr));
+        permanent ? tr("Delete Permanently (%1)").arg(sizeStr)
+                  : tr("Move to Trash (%1)").arg(sizeStr));
     m_cleanOrphansButton->setEnabled(true);
 }
 
@@ -5891,7 +5984,7 @@ void MainWindow::updateOrphanActionButtons()
             }
             QString desc = o.reason;
             if (!o.note.isEmpty()) {
-                desc += QStringLiteral("  ·  ") + o.note;
+                desc += QStringLiteral(" · ") + o.note;
             }
             m_orphanNoteLabel->setText(desc);
 

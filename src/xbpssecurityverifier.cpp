@@ -888,9 +888,11 @@ XbpsSecurityReport XbpsSecurityVerifier::auditArchiveFile(const QString &archive
     return report;
 }
 
-XbpsSecurityReport XbpsSecurityVerifier::verifyInstallTransaction(const XbpsInstallPlan &plan,
-                                                                  const QVector<XbpsRepoInfo> &repos,
-                                                                  const QString &cacheDir)
+XbpsSecurityReport XbpsSecurityVerifier::verifyInstallTransaction(
+    const XbpsInstallPlan &plan,
+    const QVector<XbpsRepoInfo> &repos,
+    const QString &cacheDir,
+    const std::function<void(int current, int total, const QString &pkgver)> &onProgress)
 {
     XbpsSecurityReport combined;
 
@@ -899,12 +901,22 @@ XbpsSecurityReport XbpsSecurityVerifier::verifyInstallTransaction(const XbpsInst
         repoSignedByUrl.insert(r.url, r.rsaSigned);
     }
 
+    QVector<const XbpsInstallPreviewItem *> targets;
+    targets.reserve(plan.items.size());
     for (const XbpsInstallPreviewItem &item : plan.items) {
         const QString act = item.action.toLower();
-        if (act != QLatin1String("install")
-            && act != QLatin1String("update")
-            && act != QLatin1String("reinstall")) {
-            continue;
+        if (act == QLatin1String("install")
+            || act == QLatin1String("update")
+            || act == QLatin1String("reinstall")) {
+            targets.append(&item);
+        }
+    }
+
+    const int totalTargets = targets.size();
+    for (int idx = 0; idx < totalTargets; ++idx) {
+        const XbpsInstallPreviewItem &item = *targets.at(idx);
+        if (onProgress) {
+            onProgress(idx + 1, totalTargets, item.pkgver);
         }
 
         const QString archivePath = locatePackageArchive(item, cacheDir);

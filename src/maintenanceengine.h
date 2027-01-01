@@ -232,4 +232,126 @@ public:
                                               QSet<QString> &emittedProgress,
                                               QSet<QString> &emittedDone,
                                               bool verbose);
+
+    struct PsiMetric {
+        bool valid = false;
+        double someAvg10 = 0.0;
+        double someAvg60 = 0.0;
+        double someAvg300 = 0.0;
+        bool hasFull = false;
+        double fullAvg10 = 0.0;
+        double fullAvg60 = 0.0;
+        double fullAvg300 = 0.0;
+    };
+
+    struct DiskSmartReport {
+        bool valid = false;
+        QString diskPath;
+        QString model;
+        QString protocol;
+        bool hasSmartStatus = false;
+        bool passed = true;
+        int temperatureC = -1;
+        int percentageUsed = -1;
+        int availableSpare = -1;
+        int availableSpareThreshold = -1;
+        int criticalWarning = 0;
+        qint64 mediaErrors = 0;
+        qint64 powerOnHours = -1;
+        qint64 reallocatedSectors = 0;
+        qint64 pendingSectors = 0;
+        qint64 uncorrectableSectors = 0;
+    };
+
+    struct FstabCheckIssue {
+        enum Severity { Info = 0, Warn, Crit };
+        Severity severity = Warn;
+        int lineNumber = 0;
+        QString mountPoint;
+        QString deviceSpec;
+        QString message;
+    };
+
+    struct FstabValidationResult {
+        int totalEntries = 0;
+        int verifiedDeviceEntries = 0;
+        QVector<FstabCheckIssue> issues;
+    };
+
+    struct XbpsAlternativeLink {
+        QString linkPath;
+        QString targetPath;
+    };
+
+    struct XbpsAlternativeGroup {
+        QString groupName;
+        QString currentProvider;
+        QVector<XbpsAlternativeLink> links;
+    };
+
+    struct XbpsPendingUpdate {
+        QString pkgver;
+        QString action;
+        qint64 downloadBytes = 0;
+    };
+
+    struct VulkanDeviceInfo {
+        QString name;
+        QString driverInfo;
+        QString deviceType;
+        bool isSoftware = false;
+    };
+
+    struct VulkanSummaryInfo {
+        bool valid = false;
+        QString instanceVersion;
+        QVector<VulkanDeviceInfo> devices;
+    };
+
+    struct VaApiSummaryInfo {
+        bool valid = false;
+        QString driverVersion;
+        int decodeProfileCount = 0;
+        bool hasH264 = false;
+        bool hasHevc = false;
+        bool hasVp9 = false;
+        bool hasAv1 = false;
+    };
+
+    struct SafeAppCacheTarget {
+        QString appName;
+        QStringList cacheDirs;
+        qint64 totalBytes = 0;
+    };
+
+    static PsiMetric parsePsiMetrics(const QString &content);
+    static DiskSmartReport parseSmartctlJson(const QString &jsonText, const QString &diskPath);
+    static DiskSmartReport parseNvmeSmartLogJson(const QString &jsonText, const QString &diskPath);
+    static FstabValidationResult validateFstabContent(
+        const QString &fstabContent,
+        const QSet<QString> &existingUuids,
+        const QSet<QString> &existingPartUuids,
+        const QSet<QString> &existingLabels,
+        const QSet<QString> &existingPartLabels,
+        const std::function<bool(const QString &)> &pathExistsFn);
+    static QVector<XbpsAlternativeGroup> parseXbpsAlternatives(const QString &output);
+    static QVector<XbpsPendingUpdate> parseXbpsPendingUpdates(const QString &output);
+    static QStringList parseFlatpakPendingUpdates(const QString &output);
+    static VulkanSummaryInfo parseVulkanInfoSummary(const QString &output);
+    static VaApiSummaryInfo parseVaInfoOutput(const QString &output);
+
+    // Clean / Deep clean pure testable helpers
+    static QStringList selectOldKernelsToPurge(const QStringList &vkpurgeKernels, bool keepNewestFallback);
+    static QVector<SafeAppCacheTarget> collectSafeDesktopAppCaches(
+        const QString &homeDir,
+        const QSet<QString> &runningComms,
+        const QStringList &runningCmdlines,
+        QStringList *skippedRunningOut = nullptr);
+    static QStringList findSafeBrokenSymlinks(const QString &homeDir);
+    static QStringList parseTrimCapableMounts(const QString &lsblkJsonText);
+    static QStringList collectFirefoxFamilySqliteDbs(
+        const QString &homeDir,
+        const QSet<QString> &runningComms,
+        const QStringList &runningCmdlines,
+        QStringList *skippedRunningOut = nullptr);
 };

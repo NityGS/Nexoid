@@ -61,6 +61,7 @@ signals:
     void notificationRequested(const QString &title, const QString &body);
     void sudoPasswordRequested(const QString &actionDescription, QString *passwordOut, bool *acceptedOut);
     void activityLogRequested(int level, const QString &category, const QString &message);
+    void loadingStateChanged(bool active, const QString &subtitle);
 
 private slots:
     void onRefreshClicked();
@@ -114,6 +115,7 @@ private:
     bool m_skipConfirmDialogs = false;
     bool m_detailsExpanded = false;
     bool m_hasEverVerifiedSv = false;
+    bool m_emittedLoading = false;
     quint64 m_scanGeneration = 0;
     quint64 m_logGeneration = 0;
 

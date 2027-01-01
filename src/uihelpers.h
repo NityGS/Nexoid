@@ -3,6 +3,7 @@
 #include <QAbstractButton>
 #include <QColor>
 #include <QDialog>
+#include <QFont>
 #include <QHash>
 #include <QIcon>
 #include <QLayout>
@@ -245,5 +246,47 @@ private:
     QColor m_running;
     QColor m_warn;
     QColor m_crit;
+};
+
+class LoadingOverlay final : public QDialog
+{
+public:
+    explicit LoadingOverlay(QWidget *host);
+    ~LoadingOverlay() override;
+
+    void setMessage(const QString &title, const QString &subtitle = QString());
+    void startLoading(const QString &title, const QString &subtitle = QString());
+    void stopLoading(bool immediate = false);
+    bool isLoading() const { return m_loading; }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+    void paintEvent(QPaintEvent *event) override;
+    void showEvent(QShowEvent *event) override;
+    void hideEvent(QHideEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+    void closeEvent(QCloseEvent *event) override;
+
+private:
+    void presentIfReady();
+    void updateCardGeometry();
+    void registerTick();
+    void unregisterTick();
+
+    friend class LoadingOverlayClock;
+
+    QWidget *m_host = nullptr;
+    QString m_title;
+    QString m_elidedTitle;
+    QString m_subtitle;
+    QFont m_titleFont;
+    QFont m_subFont;
+    bool m_loading = false;
+    bool m_registered = false;
+    bool m_presentScheduled = false;
+    int m_cardW = 300;
+    int m_cardH = 72;
+    int m_titleH = 18;
+    int m_subH = 0;
 };
 } // namespace NexoidUi

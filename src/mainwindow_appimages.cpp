@@ -84,6 +84,8 @@
 #include <KSharedConfig>
 
 #include <algorithm>
+#include <atomic>
+#include <memory>
 #include <utility>
 
 using namespace NexoidUi;
@@ -146,7 +148,7 @@ QWidget *MainWindow::buildAppImagesPage()
     metaCol->addLayout(topRow);
 
     m_appImageSubtitleLabel = new QLabel(
-        tr("Install AppImages into dedicated folders under %1/<app>/ with desktop entries and isolated config, data, cache, and state directories. Drop an .AppImage here or click Install AppImage.")
+        tr("Install AppImages into %1/<app>/ with isolated configs and desktop entries — drop an .AppImage here or click Install.")
             .arg(m_appImageManager.rootDir()),
         statusCard);
     QFont subFont = m_appImageSubtitleLabel->font();
@@ -206,24 +208,20 @@ QWidget *MainWindow::buildAppImagesPage()
     emptyLayout->addWidget(m_appImageEmptyTitle, 0, Qt::AlignHCenter);
 
     m_appImageEmptySub = new QLabel(
-        tr("Install any .AppImage into %1/<app>/ to register it as a visible desktop application with its own isolated config, data, cache, and state folders.")
+        tr("Install any .AppImage into %1/<app>/ as a desktop app with its own isolated config, cache, state, and data folders.")
             .arg(m_appImageManager.rootDir()),
         emptyPage);
     m_appImageEmptySub->setAlignment(Qt::AlignCenter);
     m_appImageEmptySub->setWordWrap(true);
     m_appImageEmptySub->setTextFormat(Qt::PlainText);
-    constexpr int kEmptyW = 480;
-    m_appImageEmptySub->setFixedWidth(kEmptyW);
-    const int wrappedH = m_appImageEmptySub->heightForWidth(kEmptyW);
-    if (wrappedH > 0) {
-        m_appImageEmptySub->setMinimumHeight(wrappedH);
-    }
+    m_appImageEmptySub->setMaximumWidth(560);
+    m_appImageEmptySub->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     applyMutedPalette(m_appImageEmptySub);
 
     auto *emptyTextRow = new QHBoxLayout();
     emptyTextRow->setContentsMargins(0, 0, 0, 0);
     emptyTextRow->addStretch(1);
-    emptyTextRow->addWidget(m_appImageEmptySub);
+    emptyTextRow->addWidget(m_appImageEmptySub, 100);
     emptyTextRow->addStretch(1);
     emptyLayout->addLayout(emptyTextRow);
 
@@ -823,7 +821,7 @@ void MainWindow::updateAppImageActionButtons()
     const QString locDesc = AppImageManager::localizedComment(*rec, m_language);
     QString desc = !locDesc.isEmpty() ? locDesc : rec->originalFileName;
     if (!rec->originalFileName.isEmpty() && desc != rec->originalFileName) {
-        desc += QStringLiteral("  ·  ") + tr("Source file: %1").arg(rec->originalFileName);
+        desc += QStringLiteral(" · ") + tr("Source file: %1").arg(rec->originalFileName);
     }
     m_appImageDetailsDescLabel->setText(desc.isEmpty() ? rec->rootDir : desc);
 
@@ -2095,7 +2093,7 @@ void MainWindow::showUpdateAppImageDialog(const QString &slug)
                     const QString oldVer = existing.version.isEmpty() ? QStringLiteral("—") : existing.version;
                     const QString newVer = insp.version.isEmpty() ? QStringLiteral("—") : insp.version;
                     cmpSummaryLbl->setText(
-                        tr("Version: %1 → %2  ·  Size: %3 → %4\nTarget: %5")
+                        tr("Version: %1 → %2 · Size: %3 → %4\nTarget: %5")
                             .arg(oldVer,
                                  newVer,
                                  formatSize(existing.appImageSizeBytes),

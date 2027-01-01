@@ -9,6 +9,7 @@
 
 #include <QDir>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QProcess>
 #include <QRegularExpression>
@@ -1070,12 +1071,438 @@ XbpsRemovePlan XbpsRepoEngine::buildRemovePlan(const QStringList &packages,
     return plan;
 }
 
+QString XbpsInstallProgressTracker::stripAnsiSequences(const QString &text)
+{
+    if (!text.contains(QChar(0x1B))) {
+        return text;
+    }
+    static const QRegularExpression ansiRe(QStringLiteral(R"(\x1B\[[0-9;?]*[A-Za-z])"));
+    QString cleaned = text;
+    cleaned.remove(ansiRe);
+    return cleaned;
+}
+
+QString XbpsInstallProgressTracker::extractPkgVerFromArchiveName(const QString &fileName)
+{
+    QString s = fileName.trimmed();
+    if (s.endsWith(QStringLiteral(".xbps.sig2"), Qt::CaseInsensitive)) {
+        s.chop(10);
+    } else if (s.endsWith(QStringLiteral(".xbps"), Qt::CaseInsensitive)) {
+        s.chop(5);
+    } else {
+        return s;
+    }
+    const int lastDot = s.lastIndexOf(QLatin1Char('.'));
+    if (lastDot > 0) {
+        const QString archSuffix = s.mid(lastDot + 1);
+        static const QRegularExpression archRe(QStringLiteral("^(?:noarch|x86_64|i686|aarch64|armv[67]l|ppc64(?:le)?|riscv64)(?:-musl)?$"));
+        if (archRe.match(archSuffix).hasMatch()) {
+            s = s.left(lastDot);
+        }
+    }
+    return s;
+}
+
+XbpsInstallProgressTracker::XbpsInstallProgressTracker(const XbpsInstallPlan &plan,
+                                                       bool syncFirst,
+                                                       bool verifySecurity,
+                                                       int repoCount)
+    : m_syncFirst(syncFirst)
+    , m_verifySecurity(verifySecurity)
+    , m_phaseCount(verifySecurity ? 3 : 0)
+    , m_syncEndPct(syncFirst ? 6 : 0)
+    , m_dlEndPct(verifySecurity ? 75 : 80)
+    , m_verifyEndPct(verifySecurity ? 78 : 84)
+    , m_auditEndPct(verifySecurity ? 86 : 84)
+    , m_repoTotal(qMax(0, repoCount))
+    , m_totalDownloadBytes(qMax<qint64>(0, plan.totalDownloadBytes))
+    , m_expectedInstallCount(plan.items.size())
+{
+    for (const XbpsInstallPreviewItem &it : plan.items) {
+        if (!it.pkgver.isEmpty()) {
+            m_plannedDownloadBytes.insert(it.pkgver, qMax<qint64>(0, it.downloadBytes));
+            if (it.downloadBytes > 0) {
+                ++m_expectedDownloadCount;
+            }
+        }
+    }
+    if (m_expectedDownloadCount <= 0) {
+        m_expectedDownloadCount = plan.items.size();
+    }
+}
+
+int XbpsInstallProgressTracker::clampMonotonic(int pct)
+{
+    const int bounded = qBound(0, pct, 100);
+    if (bounded > m_lastPercent) {
+        m_lastPercent = bounded;
+    }
+    return m_lastPercent;
+}
+
+int XbpsInstallProgressTracker::computeDownloadOverallPercent(qint64 liveBytes) const
+{
+    const int span = qMax(1, m_dlEndPct - m_syncEndPct);
+    double frac = 0.0;
+    if (m_totalDownloadBytes > 0) {
+        const qint64 denom = qMax(m_totalDownloadBytes, liveBytes);
+        frac = static_cast<double>(qBound<qint64>(0, liveBytes, denom)) / static_cast<double>(denom);
+    } else if (m_expectedDownloadCount > 0) {
+        frac = static_cast<double>(m_completedDownloads.size()) / static_cast<double>(m_expectedDownloadCount);
+    }
+    frac = qBound(0.0, frac, 1.0);
+    return m_syncEndPct + static_cast<int>(std::lround(frac * span));
+}
+
+int XbpsInstallProgressTracker::computeInstallOverallPercent() const
+{
+    const int total = qMax(1, m_expectedInstallCount);
+    const int startPct = m_auditEndPct;
+    const int endPct = 99;
+    const int span = qMax(1, endPct - startPct);
+    // Each package has 3 milestones: unpacked (0.45), configuring (0.80), installed/updated (1.0).
+    double units = 0.0;
+    QSet<QString> allSeen = m_unpackedPkgs;
+    allSeen.unite(m_configuredPkgs);
+    allSeen.unite(m_finishedPkgs);
+    for (const QString &pkg : allSeen) {
+        if (m_finishedPkgs.contains(pkg)) {
+            units += 1.0;
+        } else if (m_configuredPkgs.contains(pkg)) {
+            units += 0.80;
+        } else {
+            units += 0.45;
+        }
+    }
+    const double frac = qBound(0.0, units / static_cast<double>(total), 1.0);
+    return startPct + static_cast<int>(std::lround(frac * span));
+}
+
+XbpsProgressInfo XbpsInstallProgressTracker::makeSecurityAuditUpdate(int current, int total, const QString &pkgver)
+{
+    m_stage = XbpsProgressStage::SecurityAudit;
+    XbpsProgressInfo info;
+    info.stage = XbpsProgressStage::SecurityAudit;
+    info.phaseIndex = m_verifySecurity ? 2 : 0;
+    info.phaseCount = m_phaseCount;
+    info.currentPackage = pkgver;
+    info.itemIndex = current;
+    info.itemCount = total;
+    info.downloadedBytes = m_completedDownloadBytes;
+    info.totalDownloadBytes = m_totalDownloadBytes;
+    const int span = qMax(1, m_auditEndPct - m_verifyEndPct);
+    const double frac = (total > 0) ? qBound(0.0, static_cast<double>(current) / static_cast<double>(total), 1.0) : 1.0;
+    info.percent = clampMonotonic(m_verifyEndPct + static_cast<int>(std::lround(frac * span)));
+    return info;
+}
+
+XbpsProgressInfo XbpsInstallProgressTracker::makeStageUpdate(XbpsProgressStage stage,
+                                                             const QString &pkg,
+                                                             int phaseIndex)
+{
+    m_stage = stage;
+    XbpsProgressInfo info;
+    info.stage = stage;
+    info.phaseIndex = phaseIndex;
+    info.phaseCount = m_phaseCount;
+    info.currentPackage = pkg;
+    info.downloadedBytes = m_completedDownloadBytes;
+    info.totalDownloadBytes = m_totalDownloadBytes;
+    if (stage == XbpsProgressStage::Finished) {
+        info.percent = clampMonotonic(100);
+    } else if (stage == XbpsProgressStage::Preparing) {
+        info.percent = m_lastPercent;
+    } else if (stage == XbpsProgressStage::SyncingRepos) {
+        info.percent = clampMonotonic(qMax(1, m_syncEndPct / 2));
+    } else if (stage == XbpsProgressStage::Downloading) {
+        info.itemCount = m_expectedDownloadCount;
+        info.percent = clampMonotonic(m_syncEndPct);
+    } else if (stage == XbpsProgressStage::VerifyingIntegrity) {
+        info.percent = clampMonotonic(m_dlEndPct + 1);
+    } else if (stage == XbpsProgressStage::SecurityAudit) {
+        info.percent = clampMonotonic(m_verifyEndPct);
+    } else if (stage == XbpsProgressStage::Unpacking) {
+        info.itemCount = m_expectedInstallCount;
+        info.percent = clampMonotonic(m_auditEndPct);
+    } else {
+        info.percent = m_lastPercent;
+    }
+    return info;
+}
+
+bool XbpsInstallProgressTracker::feedLine(const QString &rawLine, XbpsProgressInfo *outInfo)
+{
+    const QString line = stripAnsiSequences(rawLine).trimmed();
+    if (line.isEmpty()) {
+        return false;
+    }
+
+    auto emitInfo = [&](XbpsProgressInfo info) -> bool {
+        if (outInfo) {
+            *outInfo = std::move(info);
+        }
+        return true;
+    };
+
+    // 1. Repository sync header: [*] Updating repository `https://...' ...
+    static const QRegularExpression syncRepoRe(
+        QStringLiteral(R"(^\[\*\]\s+Updating repository\s+[`']([^`']+)[`'])"));
+    if (const QRegularExpressionMatch m = syncRepoRe.match(line); m.hasMatch()) {
+        m_stage = XbpsProgressStage::SyncingRepos;
+        m_currentRepo = XbpsRepoEngine::friendlyRepoLabel(m.captured(1));
+        ++m_repoSeen;
+        XbpsProgressInfo info;
+        info.stage = XbpsProgressStage::SyncingRepos;
+        info.phaseIndex = m_verifySecurity ? 1 : 0;
+        info.phaseCount = m_phaseCount;
+        info.currentPackage = m_currentRepo;
+        info.itemIndex = m_repoSeen;
+        info.itemCount = qMax(m_repoTotal, m_repoSeen);
+        if (m_syncEndPct > 0) {
+            const double frac = static_cast<double>(m_repoSeen - 1) / static_cast<double>(qMax(1, info.itemCount));
+            info.percent = clampMonotonic(static_cast<int>(std::lround(frac * m_syncEndPct)));
+        } else {
+            info.percent = clampMonotonic(m_lastPercent);
+        }
+        return emitInfo(std::move(info));
+    }
+
+    // 2. Transaction pre-summary counts & total download size (authoritative post-sync numbers)
+    static const QRegularExpression dlCountRe(QStringLiteral(R"(^(\d+)\s+packages?\s+will be downloaded:)"));
+    if (const QRegularExpressionMatch m = dlCountRe.match(line); m.hasMatch()) {
+        const int n = m.captured(1).toInt();
+        if (n > 0) {
+            m_expectedDownloadCount = n;
+        }
+        return false;
+    }
+
+    static const QRegularExpression instCountRe(QStringLiteral(R"(^(\d+)\s+packages?\s+will be (?:installed|updated):)"));
+    if (const QRegularExpressionMatch m = instCountRe.match(line); m.hasMatch()) {
+        const int n = m.captured(1).toInt();
+        if (n > m_expectedInstallCount) {
+            m_expectedInstallCount = n;
+        }
+        return false;
+    }
+
+    static const QRegularExpression sizeToDlRe(QStringLiteral(R"(^Size to download:\s+(.+)$)"));
+    if (const QRegularExpressionMatch m = sizeToDlRe.match(line); m.hasMatch()) {
+        const qint64 bytes = XbpsRepoEngine::parseSizeToBytes(m.captured(1).trimmed());
+        if (bytes > 0 && (m_totalDownloadBytes <= 0 || m_syncFirst)) {
+            m_totalDownloadBytes = bytes;
+        }
+        return false;
+    }
+
+    // 3. Major phase headers
+    if (line.startsWith(QLatin1String("[*] Downloading packages"))) {
+        return emitInfo(makeStageUpdate(XbpsProgressStage::Downloading, QString(), m_verifySecurity ? 1 : 0));
+    }
+    if (line.startsWith(QLatin1String("[*] Verifying package integrity"))) {
+        if (m_totalDownloadBytes > 0 && m_completedDownloadBytes < m_totalDownloadBytes) {
+            m_completedDownloadBytes = m_totalDownloadBytes;
+        }
+        return emitInfo(makeStageUpdate(XbpsProgressStage::VerifyingIntegrity, QString(), m_verifySecurity ? 1 : 0));
+    }
+    if (line.startsWith(QLatin1String("[*] Unpacking packages"))) {
+        return emitInfo(makeStageUpdate(XbpsProgressStage::Unpacking, QString(), m_verifySecurity ? 3 : 0));
+    }
+    if (line.startsWith(QLatin1String("[*] Configuring unpacked packages"))) {
+        m_stage = XbpsProgressStage::Configuring;
+        XbpsProgressInfo info;
+        info.stage = XbpsProgressStage::Configuring;
+        info.phaseIndex = m_verifySecurity ? 3 : 0;
+        info.phaseCount = m_phaseCount;
+        info.itemCount = m_expectedInstallCount;
+        info.percent = clampMonotonic(qMax(computeInstallOverallPercent(), (m_auditEndPct + 99) / 2));
+        return emitInfo(std::move(info));
+    }
+
+    // 4. Live per-file download progress:
+    //    Non-TTY: "pkgver.x86_64.xbps: [773KB 42%] 2.4MB/s ETA: 00m01s"
+    //    TTY:     "pkgver.x86_64.xbps 773KB: [773KB 42%] 2.4MB/s ETA: 00m01s"
+    static const QRegularExpression dlProgRe(
+        QStringLiteral(R"(^(\S+?)(?:\s+\S+)?:\s+\[([0-9]+(?:[.,][0-9]+)?\s*[A-Za-z]+)\s+(\d{1,3})%\]\s+(\S+)\s+ETA:\s+(\S+))"));
+    if (const QRegularExpressionMatch m = dlProgRe.match(line); m.hasMatch()) {
+        const QString fileName = m.captured(1);
+        const qint64 parsedSize = XbpsRepoEngine::parseSizeToBytes(m.captured(2));
+        const int filePct = qBound(0, m.captured(3).toInt(), 100);
+        const QString speed = m.captured(4);
+        const QString eta = m.captured(5);
+
+        if (fileName.endsWith(QStringLiteral("-repodata"), Qt::CaseInsensitive)) {
+            XbpsProgressInfo info;
+            info.stage = XbpsProgressStage::SyncingRepos;
+            info.phaseIndex = m_verifySecurity ? 1 : 0;
+            info.phaseCount = m_phaseCount;
+            info.currentPackage = m_currentRepo.isEmpty() ? fileName : m_currentRepo;
+            info.itemIndex = qMax(1, m_repoSeen);
+            info.itemCount = qMax(m_repoTotal, info.itemIndex);
+            info.filePercent = filePct;
+            info.speedText = speed;
+            info.etaText = eta;
+            if (m_syncEndPct > 0) {
+                const double repoFrac = (static_cast<double>(info.itemIndex - 1) + filePct / 100.0)
+                    / static_cast<double>(qMax(1, info.itemCount));
+                info.percent = clampMonotonic(static_cast<int>(std::lround(repoFrac * m_syncEndPct)));
+            } else {
+                info.percent = clampMonotonic(m_lastPercent);
+            }
+            return emitInfo(std::move(info));
+        }
+
+        if (fileName.endsWith(QStringLiteral(".sig2"), Qt::CaseInsensitive)) {
+            return false;
+        }
+
+        m_stage = XbpsProgressStage::Downloading;
+        const QString pkgver = extractPkgVerFromArchiveName(fileName);
+        const qint64 planned = m_plannedDownloadBytes.value(pkgver, -1);
+        const qint64 pkgBytes = (planned > 0) ? planned : qMax<qint64>(0, parsedSize);
+        const qint64 inFlightBytes = m_completedDownloads.contains(pkgver)
+            ? 0
+            : static_cast<qint64>(std::llround(static_cast<double>(pkgBytes) * (filePct / 100.0)));
+        const qint64 liveBytes = m_completedDownloadBytes + inFlightBytes;
+
+        XbpsProgressInfo info;
+        info.stage = XbpsProgressStage::Downloading;
+        info.phaseIndex = m_verifySecurity ? 1 : 0;
+        info.phaseCount = m_phaseCount;
+        info.currentPackage = pkgver;
+        info.itemCount = qMax(m_expectedDownloadCount, m_completedDownloads.size() + 1);
+        info.itemIndex = qMin(info.itemCount, m_completedDownloads.size() + 1);
+        info.downloadedBytes = liveBytes;
+        info.totalDownloadBytes = qMax(m_totalDownloadBytes, liveBytes);
+        info.filePercent = filePct;
+        info.speedText = speed;
+        info.etaText = eta;
+        if (m_totalDownloadBytes > 0) {
+            info.percent = clampMonotonic(computeDownloadOverallPercent(liveBytes));
+        } else {
+            const int span = qMax(1, m_dlEndPct - m_syncEndPct);
+            const double frac = (static_cast<double>(m_completedDownloads.size()) + filePct / 100.0)
+                / static_cast<double>(qMax(1, info.itemCount));
+            info.percent = clampMonotonic(m_syncEndPct + static_cast<int>(std::lround(qBound(0.0, frac, 1.0) * span)));
+        }
+        return emitInfo(std::move(info));
+    }
+
+    // 5. Completed single-file download:
+    //    "pkgver.x86_64.xbps: 773KB [avg rate: 3.1MB/s]"
+    static const QRegularExpression dlDoneRe(
+        QStringLiteral(R"(^(\S+?):\s+([0-9]+(?:[.,][0-9]+)?\s*[A-Za-z]+)\s+\[avg rate:\s+([^\]]+)\])"));
+    if (const QRegularExpressionMatch m = dlDoneRe.match(line); m.hasMatch()) {
+        const QString fileName = m.captured(1);
+        const qint64 parsedSize = XbpsRepoEngine::parseSizeToBytes(m.captured(2));
+        const QString avgRate = m.captured(3).trimmed();
+
+        if (fileName.endsWith(QStringLiteral("-repodata"), Qt::CaseInsensitive)) {
+            XbpsProgressInfo info;
+            info.stage = XbpsProgressStage::SyncingRepos;
+            info.phaseIndex = m_verifySecurity ? 1 : 0;
+            info.phaseCount = m_phaseCount;
+            info.currentPackage = m_currentRepo.isEmpty() ? fileName : m_currentRepo;
+            info.itemIndex = qMax(1, m_repoSeen);
+            info.itemCount = qMax(m_repoTotal, info.itemIndex);
+            info.filePercent = 100;
+            info.speedText = avgRate;
+            if (m_syncEndPct > 0) {
+                const double repoFrac = static_cast<double>(info.itemIndex) / static_cast<double>(qMax(1, info.itemCount));
+                info.percent = clampMonotonic(static_cast<int>(std::lround(repoFrac * m_syncEndPct)));
+            } else {
+                info.percent = clampMonotonic(m_lastPercent);
+            }
+            return emitInfo(std::move(info));
+        }
+
+        if (fileName.endsWith(QStringLiteral(".sig2"), Qt::CaseInsensitive)) {
+            return false;
+        }
+
+        m_stage = XbpsProgressStage::Downloading;
+        const QString pkgver = extractPkgVerFromArchiveName(fileName);
+        if (!m_completedDownloads.contains(pkgver)) {
+            m_completedDownloads.insert(pkgver);
+            const qint64 planned = m_plannedDownloadBytes.value(pkgver, -1);
+            m_completedDownloadBytes += (planned > 0) ? planned : qMax<qint64>(0, parsedSize);
+        }
+
+        XbpsProgressInfo info;
+        info.stage = XbpsProgressStage::Downloading;
+        info.phaseIndex = m_verifySecurity ? 1 : 0;
+        info.phaseCount = m_phaseCount;
+        info.currentPackage = pkgver;
+        info.itemCount = qMax(m_expectedDownloadCount, m_completedDownloads.size());
+        info.itemIndex = m_completedDownloads.size();
+        info.downloadedBytes = m_completedDownloadBytes;
+        info.totalDownloadBytes = qMax(m_totalDownloadBytes, m_completedDownloadBytes);
+        info.filePercent = 100;
+        info.speedText = avgRate;
+        info.percent = clampMonotonic(computeDownloadOverallPercent(m_completedDownloadBytes));
+        return emitInfo(std::move(info));
+    }
+
+    // 6. Unpacking / updating / configuring / installed lines
+    static const QRegularExpression unpackRe(
+        QStringLiteral(R"(^(\S+):\s+(?:unpacking|updating to\s+\S+)\s+\.\.\.)"));
+    if (const QRegularExpressionMatch m = unpackRe.match(line); m.hasMatch()) {
+        const QString pkgver = m.captured(1);
+        m_stage = XbpsProgressStage::Unpacking;
+        m_unpackedPkgs.insert(pkgver);
+        XbpsProgressInfo info;
+        info.stage = XbpsProgressStage::Unpacking;
+        info.phaseIndex = m_verifySecurity ? 3 : 0;
+        info.phaseCount = m_phaseCount;
+        info.currentPackage = pkgver;
+        info.itemCount = qMax(m_expectedInstallCount, m_unpackedPkgs.size());
+        info.itemIndex = m_unpackedPkgs.size();
+        info.percent = clampMonotonic(computeInstallOverallPercent());
+        return emitInfo(std::move(info));
+    }
+
+    static const QRegularExpression configRe(QStringLiteral(R"(^(\S+):\s+configuring\s+\.\.\.)"));
+    if (const QRegularExpressionMatch m = configRe.match(line); m.hasMatch()) {
+        const QString pkgver = m.captured(1);
+        m_stage = XbpsProgressStage::Configuring;
+        m_configuredPkgs.insert(pkgver);
+        XbpsProgressInfo info;
+        info.stage = XbpsProgressStage::Configuring;
+        info.phaseIndex = m_verifySecurity ? 3 : 0;
+        info.phaseCount = m_phaseCount;
+        info.currentPackage = pkgver;
+        info.itemCount = qMax(m_expectedInstallCount, m_configuredPkgs.size());
+        info.itemIndex = m_configuredPkgs.size();
+        info.percent = clampMonotonic(computeInstallOverallPercent());
+        return emitInfo(std::move(info));
+    }
+
+    static const QRegularExpression doneRe(QStringLiteral(R"(^(\S+):\s+(?:installed|updated)\s+successfully\.?)"));
+    if (const QRegularExpressionMatch m = doneRe.match(line); m.hasMatch()) {
+        const QString pkgver = m.captured(1);
+        m_stage = XbpsProgressStage::Configuring;
+        m_finishedPkgs.insert(pkgver);
+        XbpsProgressInfo info;
+        info.stage = XbpsProgressStage::Configuring;
+        info.phaseIndex = m_verifySecurity ? 3 : 0;
+        info.phaseCount = m_phaseCount;
+        info.currentPackage = pkgver;
+        info.itemCount = qMax(m_expectedInstallCount, m_finishedPkgs.size());
+        info.itemIndex = m_finishedPkgs.size();
+        info.percent = clampMonotonic(computeInstallOverallPercent());
+        return emitInfo(std::move(info));
+    }
+
+    return false;
+}
+
 bool XbpsRepoEngine::runSudoCommand(const QString &program,
                                     const QStringList &args,
                                     const QString &sudoPassword,
                                     QString *outputOut,
                                     QString *errorOut,
-                                    int timeoutMs)
+                                    int timeoutMs,
+                                    const std::function<void(const QString &line)> &onLine)
 {
     const QString sudoBin = QStandardPaths::findExecutable(QStringLiteral("sudo"));
     if (sudoBin.isEmpty()) {
@@ -1105,15 +1532,80 @@ bool XbpsRepoEngine::runSudoCommand(const QString &program,
     proc.closeWriteChannel();
     payload.fill('\0');
 
-    if (!proc.waitForFinished(timeoutMs)) {
-        proc.kill();
-        if (errorOut) {
-            *errorOut = QStringLiteral("Command timed out: %1").arg(program);
+    QElapsedTimer timer;
+    timer.start();
+    QByteArray pending;
+    QStringList allLines;
+
+    auto drainBuffer = [&](bool flushTail) {
+        int pos = 0;
+        while (pos < pending.size()) {
+            const int nl = pending.indexOf('\n', pos);
+            const int cr = pending.indexOf('\r', pos);
+            int sep = -1;
+            if (nl >= 0 && cr >= 0) {
+                sep = qMin(nl, cr);
+            } else if (nl >= 0) {
+                sep = nl;
+            } else if (cr >= 0) {
+                sep = cr;
+            }
+            if (sep < 0) {
+                break;
+            }
+            const QByteArray rawLine = pending.mid(pos, sep - pos);
+            pos = sep + 1;
+            if (sep == cr && pos < pending.size() && pending.at(pos) == '\n') {
+                ++pos;
+            }
+            const QString line = XbpsInstallProgressTracker::stripAnsiSequences(QString::fromUtf8(rawLine)).trimmed();
+            if (!line.isEmpty()) {
+                allLines.append(line);
+                if (onLine) {
+                    onLine(line);
+                }
+            }
         }
-        return false;
+        if (pos > 0) {
+            pending.remove(0, pos);
+        }
+        if (flushTail && !pending.isEmpty()) {
+            const QString tail = XbpsInstallProgressTracker::stripAnsiSequences(QString::fromUtf8(pending)).trimmed();
+            pending.clear();
+            if (!tail.isEmpty()) {
+                allLines.append(tail);
+                if (onLine) {
+                    onLine(tail);
+                }
+            }
+        }
+    };
+
+    while (proc.state() != QProcess::NotRunning) {
+        const qint64 remaining = static_cast<qint64>(timeoutMs) - timer.elapsed();
+        if (remaining <= 0) {
+            proc.kill();
+            proc.waitForFinished(1000);
+            if (errorOut) {
+                *errorOut = QStringLiteral("Command timed out: %1").arg(program);
+            }
+            return false;
+        }
+        proc.waitForReadyRead(static_cast<int>(qMin<qint64>(remaining, 150)));
+        const QByteArray chunk = proc.readAllStandardOutput();
+        if (!chunk.isEmpty()) {
+            pending.append(chunk);
+            drainBuffer(false);
+        }
     }
 
-    const QString combined = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
+    const QByteArray tailChunk = proc.readAllStandardOutput();
+    if (!tailChunk.isEmpty()) {
+        pending.append(tailChunk);
+    }
+    drainBuffer(true);
+
+    const QString combined = allLines.join(QLatin1Char('\n'));
     if (outputOut) {
         *outputOut = combined;
     }
@@ -1128,7 +1620,8 @@ bool XbpsRepoEngine::runSudoCommand(const QString &program,
     return true;
 }
 
-XbpsActionResult XbpsRepoEngine::syncRepositories(const QString &sudoPassword)
+XbpsActionResult XbpsRepoEngine::syncRepositories(const QString &sudoPassword,
+                                                  const XbpsProgressCallback &onProgress)
 {
     XbpsActionResult res;
     const QString xbpsInstall = QStandardPaths::findExecutable(QStringLiteral("xbps-install"));
@@ -1137,10 +1630,87 @@ XbpsActionResult XbpsRepoEngine::syncRepositories(const QString &sudoPassword)
         return res;
     }
 
+    const QVector<XbpsRepoInfo> knownRepos = listRepositories();
+    const int totalRepos = knownRepos.size();
+    int seenRepos = 0;
+    QString currentRepo;
+    int lastPct = 0;
+
+    if (onProgress) {
+        XbpsProgressInfo init;
+        init.stage = XbpsProgressStage::SyncingRepos;
+        init.percent = totalRepos > 0 ? 0 : -1;
+        init.itemCount = totalRepos;
+        onProgress(init);
+    }
+
     res.logLines.append(QStringLiteral("  Running: sudo xbps-install -S"));
     QString out;
     QString err;
-    if (!runSudoCommand(xbpsInstall, {QStringLiteral("-S")}, sudoPassword, &out, &err, 120000)) {
+    auto handleSyncLine = [&](const QString &line) {
+        if (!onProgress) {
+            return;
+        }
+        static const QRegularExpression repoRe(
+            QStringLiteral(R"(^\[\*\]\s+Updating repository\s+[`']([^`']+)[`'])"));
+        if (const QRegularExpressionMatch m = repoRe.match(line); m.hasMatch()) {
+            currentRepo = friendlyRepoLabel(m.captured(1));
+            ++seenRepos;
+            const int denom = qMax(totalRepos, seenRepos);
+            const int pct = qBound(lastPct, ((seenRepos - 1) * 100) / qMax(1, denom), 98);
+            lastPct = pct;
+            XbpsProgressInfo info;
+            info.stage = XbpsProgressStage::SyncingRepos;
+            info.percent = pct;
+            info.currentPackage = currentRepo;
+            info.itemIndex = seenRepos;
+            info.itemCount = denom;
+            onProgress(info);
+            return;
+        }
+
+        static const QRegularExpression repodataProgRe(
+            QStringLiteral(R"(^(\S+?-repodata)(?:\s+\S+)?:\s+\[([0-9]+(?:[.,][0-9]+)?\s*[A-Za-z]+)\s+(\d{1,3})%\]\s+(\S+)\s+ETA:\s+(\S+))"));
+        if (const QRegularExpressionMatch m = repodataProgRe.match(line); m.hasMatch()) {
+            const int filePct = qBound(0, m.captured(3).toInt(), 100);
+            const int denom = qMax(totalRepos, qMax(1, seenRepos));
+            const int idx = qMax(1, seenRepos);
+            const double frac = (static_cast<double>(idx - 1) + filePct / 100.0) / static_cast<double>(denom);
+            const int pct = qBound(lastPct, static_cast<int>(std::lround(frac * 98.0)), 98);
+            lastPct = pct;
+            XbpsProgressInfo info;
+            info.stage = XbpsProgressStage::SyncingRepos;
+            info.percent = pct;
+            info.currentPackage = currentRepo.isEmpty() ? m.captured(1) : currentRepo;
+            info.itemIndex = idx;
+            info.itemCount = denom;
+            info.filePercent = filePct;
+            info.speedText = m.captured(4);
+            info.etaText = m.captured(5);
+            onProgress(info);
+            return;
+        }
+
+        static const QRegularExpression repodataDoneRe(
+            QStringLiteral(R"(^(\S+?-repodata):\s+([0-9]+(?:[.,][0-9]+)?\s*[A-Za-z]+)\s+\[avg rate:\s+([^\]]+)\])"));
+        if (const QRegularExpressionMatch m = repodataDoneRe.match(line); m.hasMatch()) {
+            const int denom = qMax(totalRepos, qMax(1, seenRepos));
+            const int idx = qMax(1, seenRepos);
+            const int pct = qBound(lastPct, (idx * 98) / qMax(1, denom), 98);
+            lastPct = pct;
+            XbpsProgressInfo info;
+            info.stage = XbpsProgressStage::SyncingRepos;
+            info.percent = pct;
+            info.currentPackage = currentRepo.isEmpty() ? m.captured(1) : currentRepo;
+            info.itemIndex = idx;
+            info.itemCount = denom;
+            info.filePercent = 100;
+            info.speedText = m.captured(3).trimmed();
+            onProgress(info);
+        }
+    };
+
+    if (!runSudoCommand(xbpsInstall, {QStringLiteral("-S")}, sudoPassword, &out, &err, 120000, handleSyncLine)) {
         res.error = err;
         for (const QString &line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
             res.logLines.append(QStringLiteral("    ") + line);
@@ -1151,6 +1721,14 @@ XbpsActionResult XbpsRepoEngine::syncRepositories(const QString &sudoPassword)
     for (const QString &line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
         res.logLines.append(QStringLiteral("    ") + line);
     }
+    if (onProgress) {
+        XbpsProgressInfo done;
+        done.stage = XbpsProgressStage::Finished;
+        done.percent = 100;
+        done.itemIndex = qMax(totalRepos, seenRepos);
+        done.itemCount = qMax(totalRepos, seenRepos);
+        onProgress(done);
+    }
     res.success = true;
     res.summary = QStringLiteral("XBPS repositories synchronized");
     return res;
@@ -1160,7 +1738,8 @@ XbpsActionResult XbpsRepoEngine::installPackages(const QStringList &packages,
                                                  bool syncFirst,
                                                  const QString &sudoPassword,
                                                  bool triggerRefreshApps,
-                                                 bool verifySecurityBeforeInstall)
+                                                 bool verifySecurityBeforeInstall,
+                                                 const XbpsProgressCallback &onProgress)
 {
     XbpsActionResult res;
     QStringList validPkgs;
@@ -1182,6 +1761,26 @@ XbpsActionResult XbpsRepoEngine::installPackages(const QStringList &packages,
 
     QStringList plannedPkgs = validPkgs;
     const QSet<QString> desktopBefore = snapshotSystemDesktopEntries();
+    const XbpsInstallPlan prePlan = buildInstallPlan(validPkgs, false);
+    const QVector<XbpsRepoInfo> hostRepos = listRepositories();
+    XbpsInstallProgressTracker tracker(prePlan, syncFirst, verifySecurityBeforeInstall, hostRepos.size());
+
+    auto streamLine = [&](const QString &line) {
+        if (!onProgress) {
+            return;
+        }
+        XbpsProgressInfo info;
+        if (tracker.feedLine(line, &info)) {
+            onProgress(info);
+        }
+    };
+
+    if (onProgress) {
+        onProgress(tracker.makeStageUpdate(
+            syncFirst ? XbpsProgressStage::SyncingRepos : XbpsProgressStage::Preparing,
+            validPkgs.size() == 1 ? validPkgs.first() : QString(),
+            verifySecurityBeforeInstall ? 1 : 0));
+    }
 
     if (verifySecurityBeforeInstall) {
         // Phase 1: Download packages only (`xbps-install -D`) and verify RSA signatures / SHA-256
@@ -1196,7 +1795,7 @@ XbpsActionResult XbpsRepoEngine::installPackages(const QStringList &packages,
 
         QString dlOut;
         QString dlErr;
-        if (!runSudoCommand(xbpsInstall, downloadArgs, sudoPassword, &dlOut, &dlErr, 600000)) {
+        if (!runSudoCommand(xbpsInstall, downloadArgs, sudoPassword, &dlOut, &dlErr, 600000, streamLine)) {
             res.error = dlErr;
             for (const QString &line : dlOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
                 res.logLines.append(QStringLiteral("    ") + line);
@@ -1209,7 +1808,7 @@ XbpsActionResult XbpsRepoEngine::installPackages(const QStringList &packages,
 
         // Phase 2: Inspect every downloaded .xbps archive (explicit packages + pulled-in dependencies)
         // for malicious install/remove scripts, destructive commands, OS backdoors, or unsafe payloads.
-        const XbpsInstallPlan postDownloadPlan = buildInstallPlan(validPkgs, false);
+        const XbpsInstallPlan postDownloadPlan = syncFirst ? buildInstallPlan(validPkgs, false) : prePlan;
         for (const XbpsInstallPreviewItem &it : postDownloadPlan.items) {
             QString pkgName;
             splitPkgVer(it.pkgver, &pkgName, nullptr);
@@ -1218,9 +1817,21 @@ XbpsActionResult XbpsRepoEngine::installPackages(const QStringList &packages,
             }
         }
 
+        if (onProgress) {
+            onProgress(tracker.makeStageUpdate(XbpsProgressStage::SecurityAudit, QString(), 2));
+        }
+
         res.logLines.append(QStringLiteral("  [Phase 2/3] Running pre-install security audit on downloaded .xbps archives…"));
-        const QVector<XbpsRepoInfo> hostRepos = listRepositories();
-        const XbpsSecurityReport secReport = XbpsSecurityVerifier::verifyInstallTransaction(postDownloadPlan, hostRepos);
+        const XbpsSecurityReport secReport = XbpsSecurityVerifier::verifyInstallTransaction(
+            postDownloadPlan,
+            hostRepos,
+            QStringLiteral("/var/cache/xbps"),
+            onProgress
+                ? std::function<void(int, int, const QString &)>(
+                      [&](int cur, int total, const QString &pkgver) {
+                          onProgress(tracker.makeSecurityAuditUpdate(cur, total, pkgver));
+                      })
+                : std::function<void(int, int, const QString &)>{});
         res.securityAuditRan = true;
         res.securityReport = secReport;
         res.logLines.append(secReport.logLines);
@@ -1239,13 +1850,17 @@ XbpsActionResult XbpsRepoEngine::installPackages(const QStringList &packages,
         installArgs << QStringLiteral("-y");
         installArgs.append(validPkgs);
 
+        if (onProgress) {
+            onProgress(tracker.makeStageUpdate(XbpsProgressStage::Unpacking, QString(), 3));
+        }
+
         res.logLines.append(
             QStringLiteral("  [Phase 3/3] Installing verified packages: sudo xbps-install %1")
                 .arg(installArgs.join(QLatin1Char(' '))));
 
         QString out;
         QString err;
-        if (!runSudoCommand(xbpsInstall, installArgs, sudoPassword, &out, &err, 600000)) {
+        if (!runSudoCommand(xbpsInstall, installArgs, sudoPassword, &out, &err, 600000, streamLine)) {
             res.error = err;
             for (const QString &line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
                 res.logLines.append(QStringLiteral("    ") + line);
@@ -1256,7 +1871,6 @@ XbpsActionResult XbpsRepoEngine::installPackages(const QStringList &packages,
             res.logLines.append(QStringLiteral("    ") + line);
         }
     } else {
-        const XbpsInstallPlan prePlan = buildInstallPlan(validPkgs, false);
         for (const XbpsInstallPreviewItem &it : prePlan.items) {
             QString pkgName;
             splitPkgVer(it.pkgver, &pkgName, nullptr);
@@ -1274,7 +1888,7 @@ XbpsActionResult XbpsRepoEngine::installPackages(const QStringList &packages,
 
         QString out;
         QString err;
-        if (!runSudoCommand(xbpsInstall, installArgs, sudoPassword, &out, &err, 600000)) {
+        if (!runSudoCommand(xbpsInstall, installArgs, sudoPassword, &out, &err, 600000, streamLine)) {
             res.error = err;
             for (const QString &line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
                 res.logLines.append(QStringLiteral("    ") + line);
@@ -1312,6 +1926,10 @@ XbpsActionResult XbpsRepoEngine::installPackages(const QStringList &packages,
         }
     }
 
+    if (onProgress) {
+        onProgress(tracker.makeStageUpdate(XbpsProgressStage::Finished, QString(), verifySecurityBeforeInstall ? 3 : 0));
+    }
+
     res.success = true;
     res.summary = validPkgs.size() == 1
         ? QStringLiteral("Installed %1 successfully").arg(validPkgs.first())
@@ -1322,7 +1940,8 @@ XbpsActionResult XbpsRepoEngine::installPackages(const QStringList &packages,
 XbpsActionResult XbpsRepoEngine::removePackages(const QStringList &packages,
                                                 const XbpsRemoveOptions &options,
                                                 const QString &sudoPassword,
-                                                const QString &homeDir)
+                                                const QString &homeDir,
+                                                const XbpsProgressCallback &onProgress)
 {
     XbpsActionResult res;
     const XbpsRemovePlan plan = buildRemovePlan(packages, options.removeUnusedDeps, options.allowProtectedSystem);
@@ -1343,6 +1962,16 @@ XbpsActionResult XbpsRepoEngine::removePackages(const QStringList &packages,
         if (!allRemovedPkgs.contains(p)) {
             allRemovedPkgs.append(p);
         }
+    }
+
+    const int removeTotal = qMax(1, allRemovedPkgs.size());
+    if (onProgress) {
+        XbpsProgressInfo init;
+        init.stage = XbpsProgressStage::Removing;
+        init.percent = 5;
+        init.itemCount = removeTotal;
+        init.currentPackage = allRemovedPkgs.first();
+        onProgress(init);
     }
 
     bool hadAnyDesktopFile = false;
@@ -1393,10 +2022,48 @@ XbpsActionResult XbpsRepoEngine::removePackages(const QStringList &packages,
     removeArgs << QStringLiteral("-y");
     removeArgs.append(plan.requestedPackages);
 
+    QSet<QString> removingSeen;
+    QSet<QString> removedDone;
+    int lastRemovePct = 8;
+    const int removeEndPct = (options.removeUserConfigs || options.cleanEmptyDirs) ? 80 : 98;
+    auto handleRemoveLine = [&](const QString &line) {
+        if (!onProgress) {
+            return;
+        }
+        static const QRegularExpression removingRe(QStringLiteral(R"(^(\S+):\s+removing\s+\.\.\.)"));
+        static const QRegularExpression removedRe(QStringLiteral(R"(^(\S+):\s+removed\s+successfully\.?)"));
+        QString pkgver;
+        if (const QRegularExpressionMatch m = removingRe.match(line); m.hasMatch()) {
+            pkgver = m.captured(1);
+            removingSeen.insert(pkgver);
+        } else if (const QRegularExpressionMatch m = removedRe.match(line); m.hasMatch()) {
+            pkgver = m.captured(1);
+            removingSeen.insert(pkgver);
+            removedDone.insert(pkgver);
+        } else {
+            return;
+        }
+        double units = 0.0;
+        for (const QString &p : removingSeen) {
+            units += removedDone.contains(p) ? 1.0 : 0.45;
+        }
+        const int denom = qMax(removeTotal, removingSeen.size());
+        const double frac = qBound(0.0, units / static_cast<double>(denom), 1.0);
+        const int pct = qBound(lastRemovePct, 8 + static_cast<int>(std::lround(frac * (removeEndPct - 8))), removeEndPct);
+        lastRemovePct = pct;
+        XbpsProgressInfo info;
+        info.stage = XbpsProgressStage::Removing;
+        info.percent = pct;
+        info.currentPackage = pkgver;
+        info.itemIndex = qMin(denom, qMax(1, removingSeen.size()));
+        info.itemCount = denom;
+        onProgress(info);
+    };
+
     res.logLines.append(QStringLiteral("  Running: sudo xbps-remove %1").arg(removeArgs.join(QLatin1Char(' '))));
     QString out;
     QString err;
-    if (!runSudoCommand(xbpsRemove, removeArgs, sudoPassword, &out, &err, 600000)) {
+    if (!runSudoCommand(xbpsRemove, removeArgs, sudoPassword, &out, &err, 600000, handleRemoveLine)) {
         res.error = err;
         for (const QString &line : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
             res.logLines.append(QStringLiteral("    ") + line);
@@ -1412,6 +2079,12 @@ XbpsActionResult XbpsRepoEngine::removePackages(const QStringList &packages,
     int removedEmptyDirs = 0;
 
     if (options.removeUserConfigs) {
+        if (onProgress) {
+            XbpsProgressInfo cleanInfo;
+            cleanInfo.stage = XbpsProgressStage::CleaningLeftovers;
+            cleanInfo.percent = qMax(lastRemovePct, 86);
+            onProgress(cleanInfo);
+        }
         const QVector<DesktopAppInfo> remainingApps = DesktopAppScanner::scan();
         const AppPathResolver resolver(effectiveHome);
         const OrphanScanner orphanScanner(effectiveHome);
@@ -1560,6 +2233,15 @@ XbpsActionResult XbpsRepoEngine::removePackages(const QStringList &packages,
                 QStringLiteral("  Removed package(s) contained %1 desktop entry file(s) — KDE desktop refresh recommended.")
                     .arg(removedDesktopFiles.size()));
         }
+    }
+
+    if (onProgress) {
+        XbpsProgressInfo doneInfo;
+        doneInfo.stage = XbpsProgressStage::Finished;
+        doneInfo.percent = 100;
+        doneInfo.itemIndex = removeTotal;
+        doneInfo.itemCount = removeTotal;
+        onProgress(doneInfo);
     }
 
     res.success = true;

@@ -453,7 +453,7 @@ QVector<NexoidResetTarget> ResetEngine::collectNexoidFactoryResetTargets(
     // 3. Nexoid local databases (~/.local/share/nexoid: maintenance-db.json, xbps-installed.json)
     if (!data.isEmpty()) {
         addTarget(data + QStringLiteral("/nexoid"),
-                  QCoreApplication::translate("ResetEngine", "Local databases (Maintenance exclusions & XBPS history)"));
+                  QCoreApplication::translate("ResetEngine", "Local databases (Maintenance & XBPS)"));
     }
 
     // 4. Nexoid internal cache (~/.cache/nexoid: UI audio cue cache)
@@ -484,7 +484,7 @@ QVector<NexoidResetTarget> ResetEngine::collectNexoidFactoryResetTargets(
                 }
                 if (isNexoidAppImage) {
                     addTarget(fi.absoluteFilePath(),
-                              QCoreApplication::translate("ResetEngine", "Nexoid AppImage launcher (%1)").arg(fn),
+                              QCoreApplication::translate("ResetEngine", "Nexoid AppImage launcher"),
                               true,
                               false);
                 }
@@ -498,7 +498,7 @@ QVector<NexoidResetTarget> ResetEngine::collectNexoidFactoryResetTargets(
         if (rootFi.exists() && rootFi.isDir()) {
             const int appCount = AppImageManager(appImgRoot, home).listInstalled().size();
             const QString label = appCount > 0
-                ? QCoreApplication::translate("ResetEngine", "Installed AppImages & isolated app data (%1 app(s))").arg(appCount)
+                ? QCoreApplication::translate("ResetEngine", "Installed AppImages & data (%1 app(s))").arg(appCount)
                 : QCoreApplication::translate("ResetEngine", "Nexoid AppImages storage directory");
             addTarget(appImgRoot, label, false, true);
         }

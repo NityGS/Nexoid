@@ -5,6 +5,8 @@
 #include <QVector>
 #include <QtGlobal>
 
+#include <functional>
+
 struct XbpsInstallPlan;
 struct XbpsRepoInfo;
 
@@ -61,7 +63,9 @@ public:
                                                bool requireSig2 = false);
 
     // Verifies every package in a downloaded XBPS install plan before `xbps-install` unpacks/runs scripts.
-    static XbpsSecurityReport verifyInstallTransaction(const XbpsInstallPlan &plan,
-                                                       const QVector<XbpsRepoInfo> &repos,
-                                                       const QString &cacheDir = QStringLiteral("/var/cache/xbps"));
+    static XbpsSecurityReport verifyInstallTransaction(
+        const XbpsInstallPlan &plan,
+        const QVector<XbpsRepoInfo> &repos,
+        const QString &cacheDir = QStringLiteral("/var/cache/xbps"),
+        const std::function<void(int current, int total, const QString &pkgver)> &onProgress = {});
 };

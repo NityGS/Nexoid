@@ -3,11 +3,13 @@
 #include "xbpssecurityverifier.h"
 
 #include <QHash>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVector>
 
 #include <atomic>
+#include <functional>
 
 struct XbpsRepoInfo {
     QString url;        // Full repository URL or local path reported by `xbps-query -L`
@@ -110,6 +112,86 @@ struct XbpsCatalogSnapshot {
     QString error;
 };
 
+enum class XbpsProgressStage {
+    Preparing,
+    SyncingRepos,
+    Downloading,
+    VerifyingIntegrity,
+    SecurityAudit,
+    Unpacking,
+    Configuring,
+    Removing,
+    CleaningLeftovers,
+    Finished,
+};
+
+struct XbpsProgressInfo {
+    XbpsProgressStage stage = XbpsProgressStage::Preparing;
+    int percent = -1;              // 0..100 for determinate bar, -1 for indeterminate
+    int phaseIndex = 0;            // 1..phaseCount when multi-phase, 0 otherwise
+    int phaseCount = 0;
+    QString currentPackage;        // Current pkgver or repo label
+    int itemIndex = 0;             // 1-based item counter
+    int itemCount = 0;             // Total items in current stage
+    qint64 downloadedBytes = 0;    // Cumulative downloaded bytes
+    qint64 totalDownloadBytes = 0; // Planned total download bytes (0 if unknown)
+    int filePercent = -1;          // 0..100 for active file download
+    QString speedText;             // e.g. "4.2 MB/s"
+    QString etaText;               // e.g. "00m05s"
+};
+
+using XbpsProgressCallback = std::function<void(const XbpsProgressInfo &)>;
+
+// Stateful streaming parser for xbps-install / xbps-remove output lines.
+// Exposed in the header so unit tests can feed synthetic output directly.
+class XbpsInstallProgressTracker
+{
+public:
+    XbpsInstallProgressTracker(const XbpsInstallPlan &plan,
+                               bool syncFirst,
+                               bool verifySecurity,
+                               int repoCount = 0);
+
+    bool feedLine(const QString &rawLine, XbpsProgressInfo *outInfo);
+    XbpsProgressInfo makeSecurityAuditUpdate(int current, int total, const QString &pkgver);
+    XbpsProgressInfo makeStageUpdate(XbpsProgressStage stage,
+                                     const QString &pkg = QString(),
+                                     int phaseIndex = 0);
+    int lastPercent() const { return m_lastPercent; }
+
+    static QString stripAnsiSequences(const QString &text);
+    static QString extractPkgVerFromArchiveName(const QString &fileName);
+
+private:
+    int clampMonotonic(int pct);
+    int computeDownloadOverallPercent(qint64 liveBytes) const;
+    int computeInstallOverallPercent() const;
+
+    bool m_syncFirst = false;
+    bool m_verifySecurity = true;
+    int m_phaseCount = 0;
+    int m_syncEndPct = 0;
+    int m_dlEndPct = 75;
+    int m_verifyEndPct = 78;
+    int m_auditEndPct = 86;
+
+    int m_repoTotal = 0;
+    int m_repoSeen = 0;
+    QString m_currentRepo;
+
+    QHash<QString, qint64> m_plannedDownloadBytes;
+    qint64 m_totalDownloadBytes = 0;
+    qint64 m_completedDownloadBytes = 0;
+    QSet<QString> m_completedDownloads;
+    int m_expectedDownloadCount = 0;
+    int m_expectedInstallCount = 0;
+    QSet<QString> m_unpackedPkgs;
+    QSet<QString> m_configuredPkgs;
+    QSet<QString> m_finishedPkgs;
+    int m_lastPercent = 0;
+    XbpsProgressStage m_stage = XbpsProgressStage::Preparing;
+};
+
 class XbpsRepoEngine
 {
 public:
@@ -123,13 +205,15 @@ public:
     static XbpsInstallPlan buildInstallPlan(const QStringList &packages,
                                             bool syncFirst = false);
 
-    static XbpsActionResult syncRepositories(const QString &sudoPassword);
+    static XbpsActionResult syncRepositories(const QString &sudoPassword,
+                                             const XbpsProgressCallback &onProgress = {});
 
     static XbpsActionResult installPackages(const QStringList &packages,
                                             bool syncFirst,
                                             const QString &sudoPassword,
                                             bool triggerRefreshApps = false,
-                                            bool verifySecurityBeforeInstall = true);
+                                            bool verifySecurityBeforeInstall = true,
+                                            const XbpsProgressCallback &onProgress = {});
 
     static XbpsRemovePlan buildRemovePlan(const QStringList &packages,
                                           bool removeUnusedDeps = true,
@@ -138,7 +222,8 @@ public:
     static XbpsActionResult removePackages(const QStringList &packages,
                                            const XbpsRemoveOptions &options,
                                            const QString &sudoPassword,
-                                           const QString &homeDir = QString());
+                                           const QString &homeDir = QString(),
+                                           const XbpsProgressCallback &onProgress = {});
 
     // Pure parsing & safety helpers exposed for unit tests.
     static qint64 parseSizeToBytes(const QString &text);
@@ -163,5 +248,6 @@ private:
                                const QString &sudoPassword,
                                QString *outputOut,
                                QString *errorOut,
-                               int timeoutMs = 600000);
+                               int timeoutMs = 600000,
+                               const std::function<void(const QString &line)> &onLine = {});
 };

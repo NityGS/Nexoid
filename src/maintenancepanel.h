@@ -65,6 +65,7 @@ signals:
     void statusBannerRequested(KMessageWidget::MessageType type, const QString &text, bool closable);
     void notificationRequested(const QString &title, const QString &body);
     void sudoPasswordRequested(const QString &actionDescription, QString *passwordOut, bool *acceptedOut);
+    void loadingStateChanged(bool active, const QString &subtitle);
 
 private slots:
     void onModeChanged();
@@ -312,6 +313,7 @@ private:
     MaintenanceSummary m_baselineSummary;
     MaintenanceMode m_activeMode = MaintenanceMode::Check;
     bool m_running = false;
+    bool m_emittedLoading = false;
     bool m_updatingExclTree = false;
     bool m_dbLoaded = false;
     bool m_sysInfoLoaded = false;

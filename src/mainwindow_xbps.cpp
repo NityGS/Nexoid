@@ -30,6 +30,7 @@
 #include <QFontMetrics>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGraphicsOpacityEffect>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QGuiApplication>
@@ -74,6 +75,7 @@
 #include <QTreeView>
 #include <QTreeWidget>
 #include <QUrl>
+#include <QVariantAnimation>
 #include <QVBoxLayout>
 
 #include <KAboutData>
@@ -84,6 +86,9 @@
 #include <KSharedConfig>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <memory>
 #include <utility>
 
 using namespace NexoidUi;
@@ -112,6 +117,396 @@ void MainWindow::stopXbpsCatalogWorker()
     }
 }
 
+void MainWindow::setXbpsCatalogLoading(bool loading)
+{
+    m_xbpsCatalogLoading = loading;
+    if (loading) {
+        beginWindowLoading(QStringLiteral("xbps_catalog"),
+                           tr("Reading configured XBPS repositories from this host…"));
+        if (m_xbpsDetailsCard) {
+            m_xbpsDetailsCard->hide();
+        }
+    } else {
+        endWindowLoading(QStringLiteral("xbps_catalog"));
+    }
+}
+
+void MainWindow::animateXbpsProgressCard(bool show)
+{
+    if (!m_xbpsProgressCard) {
+        return;
+    }
+
+    if (m_xbpsProgressAnim) {
+        m_xbpsProgressAnim->stop();
+        m_xbpsProgressAnim->deleteLater();
+        m_xbpsProgressAnim = nullptr;
+    }
+
+    const bool offscreen = (QGuiApplication::platformName() == QLatin1String("offscreen"));
+    if (offscreen) {
+        m_xbpsProgressHiding = false;
+        m_xbpsProgressCard->setGraphicsEffect(nullptr);
+        m_xbpsProgressCard->setMaximumHeight(QWIDGETSIZE_MAX);
+        m_xbpsProgressCard->setVisible(show);
+        return;
+    }
+
+    if (show) {
+        if (m_xbpsProgressCard->isVisible() && !m_xbpsProgressHiding
+            && m_xbpsProgressCard->maximumHeight() == QWIDGETSIZE_MAX) {
+            return;
+        }
+        m_xbpsProgressHiding = false;
+        m_xbpsProgressCard->setMaximumHeight(QWIDGETSIZE_MAX);
+        m_xbpsProgressCard->ensurePolished();
+        if (QLayout *l = m_xbpsProgressCard->layout()) {
+            l->invalidate();
+            l->activate();
+        }
+        const int targetH = qMax(54, m_xbpsProgressCard->sizeHint().height());
+        const int startH = m_xbpsProgressCard->isVisible() ? qBound(0, m_xbpsProgressCard->height(), targetH) : 0;
+        const qreal startFrac = (targetH > 0) ? (static_cast<qreal>(startH) / static_cast<qreal>(targetH)) : 0.0;
+
+        auto *opacityFx = new QGraphicsOpacityEffect(m_xbpsProgressCard);
+        opacityFx->setOpacity(startFrac);
+        m_xbpsProgressCard->setGraphicsEffect(opacityFx);
+        m_xbpsProgressCard->setMaximumHeight(startH);
+        m_xbpsProgressCard->show();
+
+        auto *anim = new QVariantAnimation(this);
+        anim->setDuration(220);
+        anim->setStartValue(startFrac);
+        anim->setEndValue(1.0);
+        anim->setEasingCurve(QEasingCurve::OutCubic);
+        m_xbpsProgressAnim = anim;
+
+        QPointer<QFrame> cardGuard(m_xbpsProgressCard);
+        QPointer<QGraphicsOpacityEffect> fxGuard(opacityFx);
+        connect(anim, &QVariantAnimation::valueChanged, this, [cardGuard, fxGuard, targetH](const QVariant &val) {
+            if (!cardGuard) {
+                return;
+            }
+            const qreal t = qBound<qreal>(0.0, val.toReal(), 1.0);
+            cardGuard->setMaximumHeight(static_cast<int>(std::lround(targetH * t)));
+            if (fxGuard) {
+                fxGuard->setOpacity(t);
+            }
+        });
+        connect(anim, &QVariantAnimation::finished, this, [this, anim, cardGuard]() {
+            if (m_xbpsProgressAnim == anim) {
+                m_xbpsProgressAnim = nullptr;
+            }
+            anim->deleteLater();
+            if (cardGuard && !m_xbpsProgressHiding) {
+                cardGuard->setMaximumHeight(QWIDGETSIZE_MAX);
+                cardGuard->setGraphicsEffect(nullptr);
+            }
+        });
+        anim->start();
+        return;
+    }
+
+    // Smooth animated collapse + fade-out
+    if (!m_xbpsProgressCard->isVisible()) {
+        m_xbpsProgressHiding = false;
+        return;
+    }
+    m_xbpsProgressHiding = true;
+    const int startH = qMax(1, m_xbpsProgressCard->height() > 0
+                                   ? m_xbpsProgressCard->height()
+                                   : m_xbpsProgressCard->sizeHint().height());
+
+    auto *opacityFx = new QGraphicsOpacityEffect(m_xbpsProgressCard);
+    opacityFx->setOpacity(1.0);
+    m_xbpsProgressCard->setGraphicsEffect(opacityFx);
+    m_xbpsProgressCard->setMaximumHeight(startH);
+
+    auto *anim = new QVariantAnimation(this);
+    anim->setDuration(300);
+    anim->setStartValue(1.0);
+    anim->setEndValue(0.0);
+    anim->setEasingCurve(QEasingCurve::InOutCubic);
+    m_xbpsProgressAnim = anim;
+
+    QPointer<QFrame> cardGuard(m_xbpsProgressCard);
+    QPointer<QGraphicsOpacityEffect> fxGuard(opacityFx);
+    connect(anim, &QVariantAnimation::valueChanged, this, [cardGuard, fxGuard, startH](const QVariant &val) {
+        if (!cardGuard) {
+            return;
+        }
+        const qreal t = qBound<qreal>(0.0, val.toReal(), 1.0);
+        cardGuard->setMaximumHeight(static_cast<int>(std::lround(startH * t)));
+        if (fxGuard) {
+            fxGuard->setOpacity(t);
+        }
+    });
+    connect(anim, &QVariantAnimation::finished, this, [this, anim, cardGuard]() {
+        if (m_xbpsProgressAnim == anim) {
+            m_xbpsProgressAnim = nullptr;
+        }
+        anim->deleteLater();
+        if (cardGuard && m_xbpsProgressHiding) {
+            m_xbpsProgressHiding = false;
+            cardGuard->hide();
+            cardGuard->setMaximumHeight(QWIDGETSIZE_MAX);
+            cardGuard->setGraphicsEffect(nullptr);
+        }
+    });
+    anim->start();
+}
+
+void MainWindow::showXbpsProgress(const XbpsProgressInfo &info)
+{
+    if (!m_xbpsProgressCard || !m_xbpsProgressBar || !m_xbpsProgressPhaseLabel
+        || !m_xbpsProgressStatusLabel || !m_xbpsProgressPctLabel) {
+        return;
+    }
+
+    const bool dark = palette().color(QPalette::Window).lightness() < 128;
+    const QString borderCol = dark ? QStringLiteral("#3b4045") : QStringLiteral("#c4cbd2");
+    const QString progTrackBg = dark ? QStringLiteral("#1b1e20") : QStringLiteral("#e3e7ec");
+    const QColor breezeBlue = palette().color(QPalette::Active, QPalette::Highlight);
+
+    QColor accent = breezeBlue;
+    QString phaseText;
+    QString statusText;
+
+    auto withPhase = [&](const QString &label) -> QString {
+        if (info.phaseCount > 0 && info.phaseIndex > 0) {
+            return tr("Phase %1/%2 · %3").arg(info.phaseIndex).arg(info.phaseCount).arg(label);
+        }
+        return label;
+    };
+
+    switch (info.stage) {
+    case XbpsProgressStage::Preparing:
+        accent = m_infoColor;
+        phaseText = withPhase(tr("Preparing"));
+        statusText = info.currentPackage.isEmpty()
+            ? tr("Preparing XBPS transaction…")
+            : tr("Preparing transaction for %1…").arg(info.currentPackage);
+        break;
+
+    case XbpsProgressStage::SyncingRepos:
+        accent = m_infoColor;
+        phaseText = withPhase(tr("Syncing"));
+        if (!info.currentPackage.isEmpty() && info.itemCount > 1) {
+            statusText = tr("Synchronizing repository %1 (%2/%3)…")
+                             .arg(info.currentPackage)
+                             .arg(info.itemIndex)
+                             .arg(info.itemCount);
+        } else if (!info.currentPackage.isEmpty()) {
+            statusText = tr("Synchronizing repository %1…").arg(info.currentPackage);
+        } else {
+            statusText = tr("Synchronizing host XBPS repositories…");
+        }
+        break;
+
+    case XbpsProgressStage::Downloading: {
+        accent = breezeBlue;
+        phaseText = withPhase(tr("Downloading"));
+        if (!info.currentPackage.isEmpty()) {
+            if (info.itemCount > 1 && info.itemIndex > 0) {
+                statusText = tr("Downloading %1 (%2/%3)")
+                                 .arg(info.currentPackage)
+                                 .arg(info.itemIndex)
+                                 .arg(info.itemCount);
+            } else {
+                statusText = tr("Downloading %1").arg(info.currentPackage);
+            }
+            if (info.filePercent >= 0 && info.filePercent < 100 && info.itemCount > 1) {
+                statusText += QStringLiteral(" (%1%)").arg(info.filePercent);
+            }
+            if (info.totalDownloadBytes > 0) {
+                statusText += QStringLiteral(" · %1 / %2")
+                                  .arg(formatSize(info.downloadedBytes),
+                                       formatSize(info.totalDownloadBytes));
+            }
+        } else if (info.totalDownloadBytes > 0) {
+            statusText = tr("Downloading packages (%1)…").arg(formatSize(info.totalDownloadBytes));
+        } else {
+            statusText = tr("Downloading XBPS packages…");
+        }
+        break;
+    }
+
+    case XbpsProgressStage::VerifyingIntegrity:
+        accent = m_infoColor;
+        phaseText = withPhase(tr("Verifying"));
+        statusText = tr("Verifying RSA signatures & package integrity…");
+        break;
+
+    case XbpsProgressStage::SecurityAudit:
+        accent = m_brandAccent;
+        phaseText = withPhase(tr("Security Audit"));
+        if (!info.currentPackage.isEmpty() && info.itemCount > 0) {
+            statusText = tr("Auditing package %1/%2: %3")
+                             .arg(info.itemIndex)
+                             .arg(info.itemCount)
+                             .arg(info.currentPackage);
+        } else {
+            statusText = tr("Running pre-install security audit on downloaded archives…");
+        }
+        break;
+
+    case XbpsProgressStage::Unpacking:
+        accent = breezeBlue;
+        phaseText = withPhase(tr("Unpacking"));
+        if (!info.currentPackage.isEmpty() && info.itemCount > 0) {
+            statusText = tr("Unpacking %1/%2: %3")
+                             .arg(info.itemIndex)
+                             .arg(info.itemCount)
+                             .arg(info.currentPackage);
+        } else {
+            statusText = tr("Unpacking verified packages…");
+        }
+        break;
+
+    case XbpsProgressStage::Configuring:
+        accent = breezeBlue;
+        phaseText = withPhase(tr("Configuring"));
+        if (!info.currentPackage.isEmpty() && info.itemCount > 0) {
+            statusText = tr("Configuring %1/%2: %3")
+                             .arg(info.itemIndex)
+                             .arg(info.itemCount)
+                             .arg(info.currentPackage);
+        } else {
+            statusText = tr("Configuring installed packages…");
+        }
+        break;
+
+    case XbpsProgressStage::Removing:
+        accent = m_critColor;
+        phaseText = tr("Removing");
+        if (!info.currentPackage.isEmpty() && info.itemCount > 0) {
+            statusText = tr("Removing %1/%2: %3")
+                             .arg(info.itemIndex)
+                             .arg(info.itemCount)
+                             .arg(info.currentPackage);
+        } else {
+            statusText = tr("Removing selected XBPS packages…");
+        }
+        break;
+
+    case XbpsProgressStage::CleaningLeftovers:
+        accent = m_brandAccent;
+        phaseText = tr("Cleaning");
+        statusText = tr("Cleaning unused user configs and empty directories…");
+        break;
+
+    case XbpsProgressStage::Finished:
+        accent = m_posColor;
+        phaseText = tr("Completed");
+        statusText = info.currentPackage.isEmpty()
+            ? tr("XBPS operation completed.")
+            : info.currentPackage;
+        break;
+    }
+
+    m_xbpsProgressPhaseLabel->setText(phaseText);
+    m_xbpsProgressPhaseLabel->setStyleSheet(
+        QStringLiteral("background-color: rgba(%1, %2, %3, 38);"
+                       " color: %4;"
+                       " border: 1px solid rgba(%1, %2, %3, 145);"
+                       " padding: 2px 8px;"
+                       " border-radius: 5px;")
+            .arg(accent.red())
+            .arg(accent.green())
+            .arg(accent.blue())
+            .arg(accent.name()));
+
+    m_xbpsProgressStatusLabel->setText(statusText);
+
+    if (m_xbpsProgressMetaLabel) {
+        if (!info.speedText.isEmpty() && !info.etaText.isEmpty()) {
+            m_xbpsProgressMetaLabel->setText(
+                QStringLiteral("%1 · %2 %3").arg(info.speedText, tr("ETA"), info.etaText));
+            m_xbpsProgressMetaLabel->show();
+        } else if (!info.speedText.isEmpty()) {
+            m_xbpsProgressMetaLabel->setText(info.speedText);
+            m_xbpsProgressMetaLabel->show();
+        } else {
+            m_xbpsProgressMetaLabel->hide();
+        }
+    }
+
+    m_xbpsProgressBar->setStyleSheet(
+        QStringLiteral("QProgressBar#xbpsProgressBar {"
+                       " background-color: %1;"
+                       " border: 1px solid %2;"
+                       " border-radius: 4px;"
+                       "}"
+                       "QProgressBar#xbpsProgressBar::chunk {"
+                       " background-color: %3;"
+                       " border-radius: 3px;"
+                       "}")
+            .arg(progTrackBg, borderCol, accent.name()));
+
+    if (info.percent < 0) {
+        if (m_xbpsProgressBar->maximum() != 0) {
+            m_xbpsProgressBar->setRange(0, 0);
+        }
+        m_xbpsProgressPctLabel->setText(QStringLiteral("…"));
+    } else {
+        const int pct = qBound(0, info.percent, 100);
+        if (m_xbpsProgressBar->maximum() == 0) {
+            m_xbpsProgressBar->setRange(0, 100);
+        }
+        m_xbpsProgressBar->setValue(pct);
+        m_xbpsProgressPctLabel->setText(QStringLiteral("%1%").arg(pct));
+    }
+
+    if (!m_xbpsProgressCard->isVisible() || m_xbpsProgressHiding) {
+        animateXbpsProgressCard(true);
+    }
+}
+
+void MainWindow::finishXbpsProgress(bool success, const QString &finalText)
+{
+    const quint64 gen = ++m_xbpsProgressGeneration;
+    if (!success) {
+        hideXbpsProgress(true);
+        return;
+    }
+
+    XbpsProgressInfo done;
+    done.stage = XbpsProgressStage::Finished;
+    done.percent = 100;
+    done.currentPackage = finalText;
+    showXbpsProgress(done);
+
+    QPointer<MainWindow> guard(this);
+    QTimer::singleShot(1600, this, [guard, gen]() {
+        if (guard && gen == guard->m_xbpsProgressGeneration && !guard->m_xbpsActionBusy) {
+            guard->hideXbpsProgress(true);
+        }
+    });
+}
+
+void MainWindow::hideXbpsProgress(bool animated)
+{
+    if (!m_xbpsProgressCard) {
+        return;
+    }
+    if (animated) {
+        animateXbpsProgressCard(false);
+    } else {
+        if (m_xbpsProgressAnim) {
+            m_xbpsProgressAnim->stop();
+            m_xbpsProgressAnim->deleteLater();
+            m_xbpsProgressAnim = nullptr;
+        }
+        m_xbpsProgressHiding = false;
+        m_xbpsProgressCard->setGraphicsEffect(nullptr);
+        m_xbpsProgressCard->setMaximumHeight(QWIDGETSIZE_MAX);
+        m_xbpsProgressCard->hide();
+        if (m_xbpsProgressMetaLabel) {
+            m_xbpsProgressMetaLabel->hide();
+        }
+    }
+}
+
 void MainWindow::loadXbpsCatalog(bool forceReload)
 {
     if (!forceReload && m_xbpsCatalogLoaded) {
@@ -124,6 +519,7 @@ void MainWindow::loadXbpsCatalog(bool forceReload)
     auto cancelFlag = std::make_shared<std::atomic_bool>(false);
     m_xbpsCatalogCancel = cancelFlag;
 
+    setXbpsCatalogLoading(true);
     if (m_xbpsTitleLabel) {
         m_xbpsTitleLabel->setText(tr("Loading host XBPS repositories…"));
         styleDynamicTitlePill(m_xbpsTitlePill, m_xbpsTitleLabel, m_infoColor);
@@ -131,7 +527,6 @@ void MainWindow::loadXbpsCatalog(bool forceReload)
     if (m_xbpsSubtitleLabel) {
         m_xbpsSubtitleLabel->setText(tr("Reading configured XBPS repositories from this host…"));
     }
-    setScanStatusActive(true);
 
     m_xbpsCatalogThread = QThread::create([this, gen, cancelFlag]() {
         XbpsCatalogSnapshot snap = XbpsRepoEngine::loadCatalog(cancelFlag.get());
@@ -151,12 +546,13 @@ void MainWindow::loadXbpsCatalog(bool forceReload)
                     m_xbpsCatalogThread = nullptr;
                 }
 
+                setXbpsCatalogLoading(false);
+
                 if (!snap.error.isEmpty()) {
                     m_xbpsTitleLabel->setText(tr("Could not read host XBPS repositories"));
                     styleDynamicTitlePill(m_xbpsTitlePill, m_xbpsTitleLabel, m_critColor);
                     m_xbpsSubtitleLabel->setText(snap.error);
                     showMessage(KMessageWidget::Warning, snap.error, true);
-                    finishScanStatus(m_scanGeneration);
                     return;
                 }
 
@@ -185,8 +581,6 @@ void MainWindow::loadXbpsCatalog(bool forceReload)
                         .arg(m_xbpsRepos.size())
                         .arg(liveInstalled.size())
                         .arg(m_xbpsModel->nexoidInstalledCount()));
-
-                finishScanStatus(m_scanGeneration);
             },
             Qt::QueuedConnection);
     });
@@ -232,7 +626,11 @@ void MainWindow::updateXbpsSummary()
         }
     }
 
-    if (!m_xbpsCatalogLoaded) {
+    if (m_xbpsCatalogLoading) {
+        m_xbpsTitleLabel->setText(tr("Loading host XBPS repositories…"));
+        styleDynamicTitlePill(m_xbpsTitlePill, m_xbpsTitleLabel, m_infoColor);
+        m_xbpsSubtitleLabel->setText(tr("Reading configured XBPS repositories from this host…"));
+    } else if (!m_xbpsCatalogLoaded) {
         m_xbpsTitleLabel->setText(tr("XBPS host repositories"));
         styleDynamicTitlePill(m_xbpsTitlePill, m_xbpsTitleLabel, m_infoColor);
         m_xbpsSubtitleLabel->setText(
@@ -1235,40 +1633,62 @@ void MainWindow::onXbpsSyncClicked()
     }
 
     m_xbpsActionBusy = true;
+    ++m_xbpsProgressGeneration;
     updateXbpsActionButtons();
-    setScanStatusActive(true);
+    {
+        XbpsProgressInfo init;
+        init.stage = XbpsProgressStage::SyncingRepos;
+        init.percent = m_xbpsRepos.isEmpty() ? -1 : 0;
+        init.itemCount = m_xbpsRepos.size();
+        showXbpsProgress(init);
+    }
     showMessage(KMessageWidget::Information, tr("Synchronizing host XBPS repositories…"), false);
     appendLog(QStringLiteral(""));
     appendLog(tr("[%1] Synchronizing host XBPS repositories (sudo xbps-install -S)…")
                   .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss"))));
 
-    QThread *worker = QThread::create([this, sudoPassword]() mutable {
-        const XbpsActionResult res = XbpsRepoEngine::syncRepositories(sudoPassword);
+    QPointer<MainWindow> guard(this);
+    QThread *worker = QThread::create([guard, sudoPassword]() mutable {
+        auto onProg = [guard](const XbpsProgressInfo &info) {
+            QMetaObject::invokeMethod(
+                guard,
+                [guard, info]() {
+                    if (guard && guard->m_xbpsActionBusy) {
+                        guard->showXbpsProgress(info);
+                    }
+                },
+                Qt::QueuedConnection);
+        };
+        const XbpsActionResult res = XbpsRepoEngine::syncRepositories(sudoPassword, onProg);
         sudoPassword.fill(QChar::Null);
 
         QMetaObject::invokeMethod(
-            this,
-            [this, res]() {
-                m_xbpsActionBusy = false;
+            guard,
+            [guard, res]() {
+                if (!guard) {
+                    return;
+                }
+                guard->m_xbpsActionBusy = false;
                 for (const QString &line : res.logLines) {
-                    appendLog(line);
+                    guard->appendLog(line);
                 }
                 if (res.success) {
-                    appendLog(tr("  Summary: %1").arg(res.summary));
-                    showMessage(KMessageWidget::Positive, tr("Host XBPS repositories synchronized."), true);
-                    loadXbpsCatalog(true);
+                    guard->appendLog(MainWindow::tr("  Summary: %1").arg(res.summary));
+                    guard->finishXbpsProgress(true, MainWindow::tr("Host XBPS repositories synchronized."));
+                    guard->showMessage(KMessageWidget::Positive, MainWindow::tr("Host XBPS repositories synchronized."), true);
+                    guard->loadXbpsCatalog(true);
                 } else {
-                    appendLog(tr("  ERROR: %1").arg(res.error));
-                    showMessage(KMessageWidget::Error,
-                                tr("Failed to synchronize repositories: %1").arg(res.error),
-                                true);
-                    finishScanStatus(m_scanGeneration);
+                    guard->appendLog(MainWindow::tr("  ERROR: %1").arg(res.error));
+                    guard->finishXbpsProgress(false);
+                    guard->showMessage(KMessageWidget::Error,
+                                       MainWindow::tr("Failed to synchronize repositories: %1").arg(res.error),
+                                       true);
                 }
-                updateXbpsActionButtons();
+                guard->updateXbpsActionButtons();
             },
             Qt::QueuedConnection);
     });
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    trackWorkerThread(worker);
     worker->start();
     sudoPassword.fill(QChar::Null);
 }
@@ -1308,9 +1728,20 @@ void MainWindow::onXbpsInstallClicked()
     }
 
     m_xbpsActionBusy = true;
+    ++m_xbpsProgressGeneration;
     updateXbpsActionButtons();
-    setScanStatusActive(true);
     const bool verifySecurity = m_xbpsSecurityAuditEnabled;
+    {
+        XbpsProgressInfo init;
+        init.stage = syncFirst ? XbpsProgressStage::SyncingRepos : XbpsProgressStage::Preparing;
+        init.percent = 0;
+        init.phaseIndex = verifySecurity ? 1 : 0;
+        init.phaseCount = verifySecurity ? 3 : 0;
+        init.currentPackage = selected.size() == 1 ? selected.first() : QString();
+        init.totalDownloadBytes = plan.totalDownloadBytes;
+        init.itemCount = plan.items.size();
+        showXbpsProgress(init);
+    }
     showMessage(KMessageWidget::Information,
                 verifySecurity
                     ? (selected.size() == 1
@@ -1325,69 +1756,85 @@ void MainWindow::onXbpsInstallClicked()
                   .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")),
                        selected.join(QStringLiteral(", "))));
 
-    QThread *worker = QThread::create([this, selected, syncFirst, sudoPassword, verifySecurity]() mutable {
-        const XbpsActionResult res = XbpsRepoEngine::installPackages(selected, syncFirst, sudoPassword, false, verifySecurity);
+    QPointer<MainWindow> guard(this);
+    QThread *worker = QThread::create([guard, selected, syncFirst, sudoPassword, verifySecurity]() mutable {
+        auto onProg = [guard](const XbpsProgressInfo &info) {
+            QMetaObject::invokeMethod(
+                guard,
+                [guard, info]() {
+                    if (guard && guard->m_xbpsActionBusy) {
+                        guard->showXbpsProgress(info);
+                    }
+                },
+                Qt::QueuedConnection);
+        };
+        const XbpsActionResult res = XbpsRepoEngine::installPackages(
+            selected, syncFirst, sudoPassword, false, verifySecurity, onProg);
         sudoPassword.fill(QChar::Null);
 
         QMetaObject::invokeMethod(
-            this,
-            [this, selected, res]() {
-                m_xbpsActionBusy = false;
+            guard,
+            [guard, selected, res]() {
+                if (!guard) {
+                    return;
+                }
+                guard->m_xbpsActionBusy = false;
                 for (const QString &line : res.logLines) {
-                    appendLog(line);
+                    guard->appendLog(line);
                 }
                 if (res.success) {
-                    XbpsInstallHistory::recordInstalled(m_nexoidXbpsHistory, selected);
-                    if (m_xbpsModel) {
-                        m_xbpsModel->setNexoidInstalledRecords(m_nexoidXbpsHistory);
+                    XbpsInstallHistory::recordInstalled(guard->m_nexoidXbpsHistory, selected);
+                    if (guard->m_xbpsModel) {
+                        guard->m_xbpsModel->setNexoidInstalledRecords(guard->m_nexoidXbpsHistory);
                     }
-                    appendLog(tr("  Summary: %1").arg(res.summary));
+                    guard->appendLog(MainWindow::tr("  Summary: %1").arg(res.summary));
+                    guard->finishXbpsProgress(true, res.summary);
                     if (res.securityAuditRan) {
                         const int warnCount = res.securityReport.warningCount();
                         const QString bannerMsg = warnCount > 0
-                            ? tr("%1. Security audit passed with %2 warning(s) (see Log).").arg(res.summary).arg(warnCount)
-                            : tr("%1. Security audit passed (%2 packages verified).")
+                            ? MainWindow::tr("%1. Security audit passed with %2 warning(s) (see Log).").arg(res.summary).arg(warnCount)
+                            : MainWindow::tr("%1. Security audit passed (%2 packages verified).")
                                   .arg(res.summary)
                                   .arg(res.securityReport.packagesScanned);
-                        showMessage(warnCount > 0 ? KMessageWidget::Warning : KMessageWidget::Positive, bannerMsg, true);
+                        guard->showMessage(warnCount > 0 ? KMessageWidget::Warning : KMessageWidget::Positive, bannerMsg, true);
                     } else {
-                        showMessage(KMessageWidget::Positive, res.summary + QLatin1Char('.'), true);
+                        guard->showMessage(KMessageWidget::Positive, res.summary + QLatin1Char('.'), true);
                     }
-                    if (!isActiveWindow()) {
-                        notify(tr("Nexoid — XBPS Install"), res.summary);
+                    if (!guard->isActiveWindow()) {
+                        guard->notify(MainWindow::tr("Nexoid — XBPS Install"), res.summary);
                     }
-                    m_xbpsModel->clearChecked();
-                    loadXbpsCatalog(true);
-                    rescanAll();
+                    guard->m_xbpsModel->clearChecked();
+                    guard->loadXbpsCatalog(true);
+                    guard->rescanAll();
                 } else if (res.blockedBySecurity) {
-                    appendLog(tr("  BLOCKED: %1").arg(res.error));
-                    showMessage(KMessageWidget::Error,
-                                tr("Installation blocked by security verification (%1 critical threats detected). No packages were installed.")
-                                    .arg(res.securityReport.criticalCount()),
-                                true);
-                    finishScanStatus(m_scanGeneration);
-                    showXbpsSecurityBlockedDialog(res.securityReport);
+                    guard->appendLog(MainWindow::tr("  BLOCKED: %1").arg(res.error));
+                    guard->finishXbpsProgress(false);
+                    guard->showMessage(KMessageWidget::Error,
+                                       MainWindow::tr("Installation blocked by security verification (%1 critical threats detected). No packages were installed.")
+                                           .arg(res.securityReport.criticalCount()),
+                                       true);
+                    guard->showXbpsSecurityBlockedDialog(res.securityReport);
                 } else {
-                    appendLog(tr("  ERROR: %1").arg(res.error));
-                    showMessage(KMessageWidget::Error,
-                                tr("Failed to install XBPS packages: %1").arg(res.error),
-                                true);
-                    finishScanStatus(m_scanGeneration);
+                    guard->appendLog(MainWindow::tr("  ERROR: %1").arg(res.error));
+                    guard->finishXbpsProgress(false);
+                    guard->showMessage(KMessageWidget::Error,
+                                       MainWindow::tr("Failed to install XBPS packages: %1").arg(res.error),
+                                       true);
                 }
-                updateXbpsActionButtons();
+                guard->updateXbpsActionButtons();
 
                 if (res.success && res.desktopRefreshRecommended) {
                     const int count = res.detectedDesktopFiles.size();
-                    promptAndRunKdeRefresh(
+                    guard->promptAndRunKdeRefresh(
                         count == 1
-                            ? tr("1 new or updated desktop entry was detected. Refresh KDE Plasma so it appears immediately in the launcher?")
-                            : tr("%1 new or updated desktop entries were detected. Refresh KDE Plasma so they appear immediately in the launcher?").arg(count),
+                            ? MainWindow::tr("1 new or updated desktop entry was detected. Refresh KDE Plasma so it appears immediately in the launcher?")
+                            : MainWindow::tr("%1 new or updated desktop entries were detected. Refresh KDE Plasma so they appear immediately in the launcher?").arg(count),
                         res.detectedDesktopFiles);
                 }
             },
             Qt::QueuedConnection);
     });
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    trackWorkerThread(worker);
     worker->start();
     sudoPassword.fill(QChar::Null);
 }
@@ -1879,8 +2326,16 @@ void MainWindow::onXbpsRemoveClicked()
     }
 
     m_xbpsActionBusy = true;
+    ++m_xbpsProgressGeneration;
     updateXbpsActionButtons();
-    setScanStatusActive(true);
+    {
+        XbpsProgressInfo init;
+        init.stage = XbpsProgressStage::Removing;
+        init.percent = 0;
+        init.itemCount = qMax(selected.size(), plan.items.size());
+        init.currentPackage = selected.first();
+        showXbpsProgress(init);
+    }
     showMessage(KMessageWidget::Information,
                 selected.size() == 1
                     ? tr("Removing %1…").arg(selected.first())
@@ -1891,51 +2346,66 @@ void MainWindow::onXbpsRemoveClicked()
                   .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")),
                        selected.join(QStringLiteral(", "))));
 
-    QThread *worker = QThread::create([this, selected, opts, sudoPassword]() mutable {
-        const XbpsActionResult res = XbpsRepoEngine::removePackages(selected, opts, sudoPassword);
+    QPointer<MainWindow> guard(this);
+    QThread *worker = QThread::create([guard, selected, opts, sudoPassword]() mutable {
+        auto onProg = [guard](const XbpsProgressInfo &info) {
+            QMetaObject::invokeMethod(
+                guard,
+                [guard, info]() {
+                    if (guard && guard->m_xbpsActionBusy) {
+                        guard->showXbpsProgress(info);
+                    }
+                },
+                Qt::QueuedConnection);
+        };
+        const XbpsActionResult res = XbpsRepoEngine::removePackages(selected, opts, sudoPassword, QString(), onProg);
         sudoPassword.fill(QChar::Null);
 
         QMetaObject::invokeMethod(
-            this,
-            [this, selected, res]() {
-                m_xbpsActionBusy = false;
+            guard,
+            [guard, selected, res]() {
+                if (!guard) {
+                    return;
+                }
+                guard->m_xbpsActionBusy = false;
                 for (const QString &line : res.logLines) {
-                    appendLog(line);
+                    guard->appendLog(line);
                 }
                 if (res.success) {
-                    XbpsInstallHistory::removePackages(m_nexoidXbpsHistory, selected);
-                    if (m_xbpsModel) {
-                        m_xbpsModel->setNexoidInstalledRecords(m_nexoidXbpsHistory);
+                    XbpsInstallHistory::removePackages(guard->m_nexoidXbpsHistory, selected);
+                    if (guard->m_xbpsModel) {
+                        guard->m_xbpsModel->setNexoidInstalledRecords(guard->m_nexoidXbpsHistory);
                     }
-                    appendLog(tr("  Summary: %1").arg(res.summary));
-                    showMessage(KMessageWidget::Positive, res.summary + QLatin1Char('.'), true);
-                    if (!isActiveWindow()) {
-                        notify(tr("Nexoid — XBPS Removal"), res.summary);
+                    guard->appendLog(MainWindow::tr("  Summary: %1").arg(res.summary));
+                    guard->finishXbpsProgress(true, res.summary);
+                    guard->showMessage(KMessageWidget::Positive, res.summary + QLatin1Char('.'), true);
+                    if (!guard->isActiveWindow()) {
+                        guard->notify(MainWindow::tr("Nexoid — XBPS Removal"), res.summary);
                     }
-                    m_xbpsModel->clearRemoveChecked();
-                    loadXbpsCatalog(true);
-                    rescanAll();
+                    guard->m_xbpsModel->clearRemoveChecked();
+                    guard->loadXbpsCatalog(true);
+                    guard->rescanAll();
                 } else {
-                    appendLog(tr("  ERROR: %1").arg(res.error));
-                    showMessage(KMessageWidget::Error,
-                                tr("Failed to remove XBPS packages: %1").arg(res.error),
-                                true);
-                    finishScanStatus(m_scanGeneration);
+                    guard->appendLog(MainWindow::tr("  ERROR: %1").arg(res.error));
+                    guard->finishXbpsProgress(false);
+                    guard->showMessage(KMessageWidget::Error,
+                                       MainWindow::tr("Failed to remove XBPS packages: %1").arg(res.error),
+                                       true);
                 }
-                updateXbpsActionButtons();
+                guard->updateXbpsActionButtons();
 
                 if (res.success && res.desktopRefreshRecommended) {
                     const int count = res.detectedDesktopFiles.size();
-                    promptAndRunKdeRefresh(
+                    guard->promptAndRunKdeRefresh(
                         count == 1
-                            ? tr("1 removed desktop entry was detected. Refresh KDE Plasma to clear it from the launcher and icon caches?")
-                            : tr("%1 removed desktop entries were detected. Refresh KDE Plasma to clear them from the launcher and icon caches?").arg(count),
+                            ? MainWindow::tr("1 removed desktop entry was detected. Refresh KDE Plasma to clear it from the launcher and icon caches?")
+                            : MainWindow::tr("%1 removed desktop entries were detected. Refresh KDE Plasma to clear them from the launcher and icon caches?").arg(count),
                         res.detectedDesktopFiles);
                 }
             },
             Qt::QueuedConnection);
     });
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    trackWorkerThread(worker);
     worker->start();
     sudoPassword.fill(QChar::Null);
 }

@@ -5,25 +5,36 @@
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QElapsedTimer>
 #include <QEnterEvent>
+#include <QEvent>
 #include <QFontDatabase>
 #include <QFontMetrics>
 #include <QFrame>
 #include <QGridLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QHideEvent>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMimeData>
 #include <QPainter>
+#include <QPen>
 #include <QPixmap>
+#include <QPointer>
 #include <QScreen>
 #include <QScrollArea>
+#include <QSet>
+#include <QShowEvent>
+#include <QStyle>
 #include <QTemporaryFile>
+#include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QUrl>
@@ -31,6 +42,8 @@
 
 #include <KMessageWidget>
 
+#include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace NexoidUi
@@ -1051,5 +1064,373 @@ void AppListDelegate::paint(QPainter *painter,
     }
 
     painter->restore();
+}
+
+class LoadingOverlayClock final : public QObject
+{
+public:
+    static LoadingOverlayClock &instance()
+    {
+        static LoadingOverlayClock clock;
+        return clock;
+    }
+
+    qint64 nowMs()
+    {
+        if (!m_elapsed.isValid()) {
+            m_elapsed.start();
+        }
+        return m_elapsed.elapsed();
+    }
+
+    void add(LoadingOverlay *w)
+    {
+        if (!w || m_widgets.contains(w)) {
+            return;
+        }
+        m_widgets.insert(w);
+        if (!m_elapsed.isValid()) {
+            m_elapsed.start();
+        }
+        if (m_widgets.size() == 1
+            && QGuiApplication::platformName() != QLatin1String("offscreen")) {
+            m_timer.start();
+        }
+    }
+
+    void remove(LoadingOverlay *w)
+    {
+        if (!w) {
+            return;
+        }
+        m_widgets.remove(w);
+        if (m_widgets.isEmpty()) {
+            m_timer.stop();
+        }
+    }
+
+    qreal spinnerAngleDeg()
+    {
+        constexpr qreal kRevMs = 900.0;
+        const qreal t = std::fmod(static_cast<qreal>(nowMs()), kRevMs) / kRevMs;
+        return t * 360.0;
+    }
+
+private:
+    LoadingOverlayClock()
+    {
+        m_timer.setInterval(16);
+        connect(&m_timer, &QTimer::timeout, this, [this]() {
+            if (m_widgets.isEmpty()) {
+                m_timer.stop();
+                return;
+            }
+            const auto snapshot = m_widgets;
+            for (LoadingOverlay *w : snapshot) {
+                if (!w) {
+                    continue;
+                }
+                if (w->isVisible() && w->m_loading) {
+                    w->update();
+                } else if (!w->m_loading) {
+                    w->stopLoading(true);
+                }
+            }
+        });
+    }
+
+    QTimer m_timer;
+    QElapsedTimer m_elapsed;
+    QSet<LoadingOverlay *> m_widgets;
+};
+
+namespace
+{
+constexpr int kLoadingShadowMargin = 10;
+constexpr int kLoadingPadX = 22;
+constexpr int kLoadingPadY = 18;
+constexpr int kLoadingSpinnerSize = 30;
+constexpr int kLoadingGapX = 14;
+} // namespace
+
+LoadingOverlay::LoadingOverlay(QWidget *host)
+    : QDialog(host, Qt::Dialog | Qt::FramelessWindowHint)
+    , m_host(host)
+{
+    setWindowModality(Qt::WindowModal);
+    setAttribute(Qt::WA_TranslucentBackground, true);
+    setSizeGripEnabled(false);
+    setFocusPolicy(Qt::NoFocus);
+    if (m_host) {
+        m_host->installEventFilter(this);
+    }
+    hide();
+}
+
+LoadingOverlay::~LoadingOverlay()
+{
+    unregisterTick();
+    if (m_host) {
+        m_host->removeEventFilter(this);
+    }
+}
+
+void LoadingOverlay::setMessage(const QString &title, const QString &subtitle)
+{
+    m_title = title;
+    m_subtitle = subtitle;
+    if (isVisible()) {
+        updateCardGeometry();
+        update();
+    }
+}
+
+void LoadingOverlay::startLoading(const QString &title, const QString &subtitle)
+{
+    m_title = title;
+    m_subtitle = subtitle;
+    m_loading = true;
+
+    if (!m_host || !m_host->isVisible()) {
+        return;
+    }
+
+    if (isVisible()) {
+        updateCardGeometry();
+        registerTick();
+        update();
+        return;
+    }
+
+    presentIfReady();
+}
+
+void LoadingOverlay::presentIfReady()
+{
+    if (!m_loading || !m_host || !m_host->isVisible()) {
+        return;
+    }
+    if (QWidget *activeModal = QApplication::activeModalWidget()) {
+        if (activeModal != this) {
+            return;
+        }
+    }
+    updateCardGeometry();
+    show();
+    registerTick();
+    update();
+}
+
+void LoadingOverlay::stopLoading(bool immediate)
+{
+    Q_UNUSED(immediate);
+    m_loading = false;
+    m_presentScheduled = false;
+    unregisterTick();
+    if (!isHidden()) {
+        hide();
+    }
+}
+
+bool LoadingOverlay::eventFilter(QObject *watched, QEvent *event)
+{
+    const QEvent::Type t = event->type();
+    if (t != QEvent::Show && t != QEvent::Resize && t != QEvent::Move && t != QEvent::Hide) {
+        return QDialog::eventFilter(watched, event);
+    }
+    if (watched == m_host) {
+        if (t == QEvent::Show && m_loading && !isVisible() && !m_presentScheduled) {
+            m_presentScheduled = true;
+            QPointer<LoadingOverlay> guard(this);
+            QTimer::singleShot(0, this, [guard]() {
+                if (!guard) {
+                    return;
+                }
+                guard->m_presentScheduled = false;
+                guard->presentIfReady();
+            });
+        } else if ((t == QEvent::Resize || t == QEvent::Move) && isVisible()) {
+            updateCardGeometry();
+        } else if (t == QEvent::Hide && isVisible()) {
+            hide();
+        }
+    }
+    return QDialog::eventFilter(watched, event);
+}
+
+void LoadingOverlay::updateCardGeometry()
+{
+    m_titleFont = QFontDatabase::systemFont(QFontDatabase::GeneralFont);
+    m_titleFont.setBold(true);
+    m_titleFont.setPointSizeF((m_titleFont.pointSizeF() > 0 ? m_titleFont.pointSizeF() : 9.5) + 1.0);
+
+    m_subFont = QFontDatabase::systemFont(QFontDatabase::GeneralFont);
+    m_subFont.setPointSizeF(qMax(8.5, (m_subFont.pointSizeF() > 0 ? m_subFont.pointSizeF() : 9.5) - 0.5));
+
+    const QString titleText = m_title.isEmpty()
+        ? QCoreApplication::translate("MainWindow", "Loading…")
+        : m_title;
+    const QFontMetrics titleFm(m_titleFont);
+    const QFontMetrics subFm(m_subFont);
+
+    const int hostW = (m_host && m_host->width() > 260) ? m_host->width() : 640;
+    const int maxCardW = qMin(430, qMax(240, hostW - 60));
+    const int minCardW = qMin(290, maxCardW);
+
+    const int maxTextW = qMax(120, maxCardW - kLoadingPadX * 2 - kLoadingSpinnerSize - kLoadingGapX);
+    const int titleW = qMin(maxTextW, titleFm.horizontalAdvance(titleText));
+    int subW = 0;
+    int subH = 0;
+    if (!m_subtitle.isEmpty()) {
+        const QRect subBound = subFm.boundingRect(QRect(0, 0, maxTextW, 120),
+                                                  Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap,
+                                                  m_subtitle);
+        subW = qMin(maxTextW, subBound.width());
+        subH = subBound.height();
+    }
+
+    const int textBlockW = qMax(titleW, subW);
+    m_titleH = titleFm.height();
+    const int textBlockH = m_titleH + (subH > 0 ? (3 + subH) : 0);
+    m_subH = subH;
+    m_cardW = qBound(minCardW, kLoadingPadX * 2 + kLoadingSpinnerSize + kLoadingGapX + textBlockW + 4, maxCardW);
+    m_cardH = qMax(68, kLoadingPadY * 2 + qMax(kLoadingSpinnerSize, textBlockH));
+    const int availTitleW = qMax(40, m_cardW - kLoadingPadX * 2 - kLoadingSpinnerSize - kLoadingGapX);
+    m_elidedTitle = titleFm.elidedText(titleText, Qt::ElideRight, availTitleW);
+
+    const int totalW = m_cardW + kLoadingShadowMargin * 2;
+    const int totalH = m_cardH + kLoadingShadowMargin * 2;
+    setFixedSize(totalW, totalH);
+
+    if (m_host && m_host->isVisible()) {
+        const QRect hostGeom = m_host->frameGeometry();
+        move(hostGeom.center() - QPoint(totalW / 2, totalH / 2));
+    }
+}
+
+void LoadingOverlay::registerTick()
+{
+    if (!m_registered) {
+        m_registered = true;
+        LoadingOverlayClock::instance().add(this);
+    }
+}
+
+void LoadingOverlay::unregisterTick()
+{
+    if (m_registered) {
+        m_registered = false;
+        LoadingOverlayClock::instance().remove(this);
+    }
+}
+
+void LoadingOverlay::showEvent(QShowEvent *event)
+{
+    QDialog::showEvent(event);
+    if (!m_loading) {
+        stopLoading(true);
+        return;
+    }
+    registerTick();
+}
+
+void LoadingOverlay::hideEvent(QHideEvent *event)
+{
+    unregisterTick();
+    QDialog::hideEvent(event);
+}
+
+void LoadingOverlay::keyPressEvent(QKeyEvent *event)
+{
+    if (event && event->key() == Qt::Key_Escape && m_loading) {
+        event->accept();
+        return;
+    }
+    QDialog::keyPressEvent(event);
+}
+
+void LoadingOverlay::closeEvent(QCloseEvent *event)
+{
+    if (m_loading) {
+        event->ignore();
+        return;
+    }
+    QDialog::closeEvent(event);
+}
+
+void LoadingOverlay::paintEvent(QPaintEvent *event)
+{
+    Q_UNUSED(event);
+
+    const QRect r = rect();
+    if (r.width() <= 8 || r.height() <= 8) {
+        return;
+    }
+
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+
+    const bool dark = palette().color(QPalette::Window).lightness() < 128;
+    const QColor accent = palette().color(QPalette::Active, QPalette::Highlight);
+    const QColor cardBg = dark ? QColor(0x23, 0x26, 0x29) : QColor(0xfc, 0xfc, 0xfc);
+    const QColor cardBorder = dark ? QColor(0x46, 0x4d, 0x54) : QColor(0xbc, 0xc4, 0xcc);
+    const QColor titleCol = palette().color(QPalette::WindowText);
+    const QColor subCol = dark ? QColor(0x9a, 0xa4, 0xae) : QColor(0x55, 0x60, 0x6c);
+
+    const QRectF cardRect(kLoadingShadowMargin,
+                          kLoadingShadowMargin,
+                          r.width() - kLoadingShadowMargin * 2,
+                          r.height() - kLoadingShadowMargin * 2);
+
+    // Subtle soft shadow around the floating loading card
+    painter.setPen(Qt::NoPen);
+    for (int i = 3; i >= 1; --i) {
+        const int alpha = dark ? (26 - i * 6) : (18 - i * 4);
+        painter.setBrush(QColor(0, 0, 0, qMax(2, alpha)));
+        painter.drawRoundedRect(cardRect.adjusted(-i * 1.5, -i + 2.0, i * 1.5, i * 2.0 + 2.0),
+                                8.0 + i,
+                                8.0 + i);
+    }
+
+    // Floating Breeze dialog-style card
+    painter.setBrush(cardBg);
+    painter.setPen(QPen(cardBorder, 1.0));
+    painter.drawRoundedRect(cardRect.adjusted(0.5, 0.5, -0.5, -0.5), 8.0, 8.0);
+
+    // Circular Breeze spinner on the left
+    const QRectF spinRect(cardRect.left() + kLoadingPadX,
+                          cardRect.top() + (cardRect.height() - kLoadingSpinnerSize) / 2.0,
+                          kLoadingSpinnerSize,
+                          kLoadingSpinnerSize);
+    const QColor trackCol = dark ? QColor(255, 255, 255, 32) : QColor(0, 0, 0, 24);
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(trackCol, 3.0, Qt::SolidLine, Qt::RoundCap));
+    painter.drawEllipse(spinRect.adjusted(2.0, 2.0, -2.0, -2.0));
+
+    const qreal startAngle = -LoadingOverlayClock::instance().spinnerAngleDeg();
+    painter.setPen(QPen(accent, 3.0, Qt::SolidLine, Qt::RoundCap));
+    painter.drawArc(spinRect.adjusted(2.0, 2.0, -2.0, -2.0),
+                    static_cast<int>(startAngle * 16.0),
+                    -105 * 16);
+
+    // Title + optional subtitle (fonts & elided title precomputed in updateCardGeometry())
+    const int textBlockH = m_titleH + (m_subH > 0 ? (3 + m_subH) : 0);
+    const qreal textX = spinRect.right() + kLoadingGapX;
+    const qreal textY = cardRect.top() + (cardRect.height() - textBlockH) / 2.0;
+    const qreal textW = cardRect.right() - kLoadingPadX - textX;
+
+    painter.setFont(m_titleFont);
+    painter.setPen(titleCol);
+    painter.drawText(QRectF(textX, textY, textW, m_titleH + 2),
+                     Qt::AlignLeft | Qt::AlignVCenter,
+                     m_elidedTitle);
+
+    if (!m_subtitle.isEmpty()) {
+        painter.setFont(m_subFont);
+        painter.setPen(subCol);
+        painter.drawText(QRectF(textX, textY + m_titleH + 3.0, textW, m_subH + 4),
+                         Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap,
+                         m_subtitle);
+    }
 }
 } // namespace NexoidUi

@@ -6,6 +6,7 @@
 #include "runitservicespanel.h"
 #include "uihelpers.h"
 #include "uisound.h"
+#include "uninstallengine.h"
 #include "xbpscatalogmodel.h"
 
 #include <QAbstractButton>
@@ -49,6 +50,7 @@
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -60,6 +62,8 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
+#include <QStyle>
+#include <QStyleOptionButton>
 #include <QStyledItemDelegate>
 #include <QTabBar>
 #include <QTabWidget>
@@ -84,6 +88,7 @@
 #include <KSharedConfig>
 
 #include <algorithm>
+#include <memory>
 #include <utility>
 
 using namespace NexoidUi;
@@ -240,7 +245,7 @@ void MainWindow::promptAndRunKdeRefresh(const QString &contextSummary, const QSt
     }
 
     m_kdeRefreshBusy = true;
-    setScanStatusActive(true);
+    beginWindowLoading(QStringLiteral("kde_refresh"), tr("Refreshing KDE Plasma desktop…"));
     showMessage(KMessageWidget::Information, tr("Refreshing KDE Plasma desktop…"), false);
     appendLog(tr("  Running built-in KDE desktop refresh…"));
 
@@ -251,6 +256,7 @@ void MainWindow::promptAndRunKdeRefresh(const QString &contextSummary, const QSt
             this,
             [this, refresh]() {
                 m_kdeRefreshBusy = false;
+                endWindowLoading(QStringLiteral("kde_refresh"));
                 for (const QString &line : refresh.logLines) {
                     appendLog(line);
                 }
@@ -1553,7 +1559,7 @@ void MainWindow::onSettings()
     auto *scrollContent = new QWidget(scrollArea);
     auto *contentLayout = new QVBoxLayout(scrollContent);
     contentLayout->setContentsMargins(2, 0, 6, 2);
-    contentLayout->setSpacing(10);
+    contentLayout->setSpacing(12);
     scrollArea->setWidget(scrollContent);
     layout->addWidget(scrollArea, 1);
 
@@ -1589,8 +1595,8 @@ void MainWindow::onSettings()
     generalBox->setObjectName(QStringLiteral("settingsCard"));
     generalBox->setStyleSheet(cardStyle);
     auto *generalLayout = new QVBoxLayout(generalBox);
-    generalLayout->setContentsMargins(12, 8, 12, 12);
-    generalLayout->setSpacing(8);
+    generalLayout->setContentsMargins(14, 10, 14, 12);
+    generalLayout->setSpacing(10);
 
     auto *langRow = new QHBoxLayout();
     langRow->setContentsMargins(0, 0, 0, 0);
@@ -1624,14 +1630,37 @@ void MainWindow::onSettings()
 
     auto *autoRefreshCheck = new QCheckBox(generalBox);
     autoRefreshCheck->setChecked(m_autoRefreshEnabled);
-    generalLayout->addWidget(autoRefreshCheck);
+
+    // Measure exact Breeze checkbox text X-offset so every hint & nested control aligns to the pixel.
+    autoRefreshCheck->ensurePolished();
+    QStyleOptionButton cbMeasureOpt;
+    cbMeasureOpt.initFrom(autoRefreshCheck);
+    const int checkIndent = qBound(
+        20,
+        autoRefreshCheck->style()->subElementRect(QStyle::SE_CheckBoxContents, &cbMeasureOpt, autoRefreshCheck).left(),
+        36);
+
+    auto addSettingPair = [](QVBoxLayout *parentLayout, QWidget *primary, QLabel *hint) {
+        auto *pair = new QVBoxLayout();
+        pair->setContentsMargins(0, 0, 0, 0);
+        pair->setSpacing(4);
+        pair->addWidget(primary);
+        pair->addWidget(hint);
+        parentLayout->addLayout(pair);
+    };
+
+    auto *autoRefreshHint = new QLabel(generalBox);
+    autoRefreshHint->setFont(hintFont);
+    autoRefreshHint->setWordWrap(true);
+    autoRefreshHint->setContentsMargins(checkIndent, 0, 0, 0);
+    autoRefreshHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
 
     auto *intervalRow = new QHBoxLayout();
-    intervalRow->setContentsMargins(24, 0, 0, 0);
+    intervalRow->setContentsMargins(checkIndent, 4, 0, 0);
     intervalRow->setSpacing(8);
 
     auto *intervalLabel = new QLabel(generalBox);
-    intervalRow->addWidget(intervalLabel, 1, Qt::AlignVCenter);
+    intervalRow->addWidget(intervalLabel, 0, Qt::AlignVCenter);
 
     const bool useMinutes = (m_autoRefreshIntervalSec >= 60 && m_autoRefreshIntervalSec % 60 == 0);
     auto *intervalSpin = new QSpinBox(generalBox);
@@ -1650,6 +1679,7 @@ void MainWindow::onSettings()
     intervalUnitCombo->setFocusPolicy(Qt::NoFocus);
     intervalUnitCombo->setCurrentIndex(useMinutes ? 1 : 0);
     intervalRow->addWidget(intervalUnitCombo, 0, Qt::AlignVCenter);
+    intervalRow->addStretch(1);
 
     auto syncIntervalEnabled = [&](bool enabled) {
         intervalLabel->setEnabled(enabled);
@@ -1657,14 +1687,14 @@ void MainWindow::onSettings()
         intervalUnitCombo->setEnabled(enabled);
     };
     syncIntervalEnabled(m_autoRefreshEnabled);
-    generalLayout->addLayout(intervalRow);
 
-    auto *autoRefreshHint = new QLabel(generalBox);
-    autoRefreshHint->setFont(hintFont);
-    autoRefreshHint->setWordWrap(true);
-    autoRefreshHint->setContentsMargins(24, 0, 0, 0);
-    autoRefreshHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
-    generalLayout->addWidget(autoRefreshHint);
+    auto *autoRefreshGroup = new QVBoxLayout();
+    autoRefreshGroup->setContentsMargins(0, 0, 0, 0);
+    autoRefreshGroup->setSpacing(4);
+    autoRefreshGroup->addWidget(autoRefreshCheck);
+    autoRefreshGroup->addWidget(autoRefreshHint);
+    autoRefreshGroup->addLayout(intervalRow);
+    generalLayout->addLayout(autoRefreshGroup);
 
     auto *terminalDivider = new QFrame(generalBox);
     terminalDivider->setFrameShape(QFrame::NoFrame);
@@ -1674,14 +1704,13 @@ void MainWindow::onSettings()
 
     auto *showTerminalCheck = new QCheckBox(generalBox);
     showTerminalCheck->setChecked(m_showTerminalApps);
-    generalLayout->addWidget(showTerminalCheck);
 
     auto *showTerminalHint = new QLabel(generalBox);
     showTerminalHint->setFont(hintFont);
     showTerminalHint->setWordWrap(true);
-    showTerminalHint->setContentsMargins(24, 0, 0, 0);
+    showTerminalHint->setContentsMargins(checkIndent, 0, 0, 0);
     showTerminalHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
-    generalLayout->addWidget(showTerminalHint);
+    addSettingPair(generalLayout, showTerminalCheck, showTerminalHint);
 
     auto *xbpsFilterDivider = new QFrame(generalBox);
     xbpsFilterDivider->setFrameShape(QFrame::NoFrame);
@@ -1691,14 +1720,13 @@ void MainWindow::onSettings()
 
     auto *hideDevLibCheck = new QCheckBox(generalBox);
     hideDevLibCheck->setChecked(m_hideDevLibPackages);
-    generalLayout->addWidget(hideDevLibCheck);
 
     auto *hideDevLibHint = new QLabel(generalBox);
     hideDevLibHint->setFont(hintFont);
     hideDevLibHint->setWordWrap(true);
-    hideDevLibHint->setContentsMargins(24, 0, 0, 0);
+    hideDevLibHint->setContentsMargins(checkIndent, 0, 0, 0);
     hideDevLibHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
-    generalLayout->addWidget(hideDevLibHint);
+    addSettingPair(generalLayout, hideDevLibCheck, hideDevLibHint);
 
     auto *runitFilterDivider = new QFrame(generalBox);
     runitFilterDivider->setFrameShape(QFrame::NoFrame);
@@ -1708,14 +1736,13 @@ void MainWindow::onSettings()
 
     auto *hideRunitTemplatesCheck = new QCheckBox(generalBox);
     hideRunitTemplatesCheck->setChecked(m_hideRunitTemplates);
-    generalLayout->addWidget(hideRunitTemplatesCheck);
 
     auto *hideRunitTemplatesHint = new QLabel(generalBox);
     hideRunitTemplatesHint->setFont(hintFont);
     hideRunitTemplatesHint->setWordWrap(true);
-    hideRunitTemplatesHint->setContentsMargins(24, 0, 0, 0);
+    hideRunitTemplatesHint->setContentsMargins(checkIndent, 0, 0, 0);
     hideRunitTemplatesHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
-    generalLayout->addWidget(hideRunitTemplatesHint);
+    addSettingPair(generalLayout, hideRunitTemplatesCheck, hideRunitTemplatesHint);
 
     auto *muteSoundsDivider = new QFrame(generalBox);
     muteSoundsDivider->setFrameShape(QFrame::NoFrame);
@@ -1725,14 +1752,13 @@ void MainWindow::onSettings()
 
     auto *muteUiSoundsCheck = new QCheckBox(generalBox);
     muteUiSoundsCheck->setChecked(m_muteUiSounds);
-    generalLayout->addWidget(muteUiSoundsCheck);
 
     auto *muteUiSoundsHint = new QLabel(generalBox);
     muteUiSoundsHint->setFont(hintFont);
     muteUiSoundsHint->setWordWrap(true);
-    muteUiSoundsHint->setContentsMargins(24, 0, 0, 0);
+    muteUiSoundsHint->setContentsMargins(checkIndent, 0, 0, 0);
     muteUiSoundsHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
-    generalLayout->addWidget(muteUiSoundsHint);
+    addSettingPair(generalLayout, muteUiSoundsCheck, muteUiSoundsHint);
 
     contentLayout->addWidget(generalBox);
 
@@ -1741,19 +1767,18 @@ void MainWindow::onSettings()
     appImagesBox->setObjectName(QStringLiteral("settingsCard"));
     appImagesBox->setStyleSheet(cardStyle);
     auto *appImagesLayout = new QVBoxLayout(appImagesBox);
-    appImagesLayout->setContentsMargins(12, 8, 12, 12);
-    appImagesLayout->setSpacing(8);
+    appImagesLayout->setContentsMargins(14, 10, 14, 12);
+    appImagesLayout->setSpacing(10);
 
     auto *autoDeleteAppImgSrcCheck = new QCheckBox(appImagesBox);
     autoDeleteAppImgSrcCheck->setChecked(m_deleteAppImageSourceByDefault);
-    appImagesLayout->addWidget(autoDeleteAppImgSrcCheck);
 
     auto *autoDeleteAppImgSrcHint = new QLabel(appImagesBox);
     autoDeleteAppImgSrcHint->setFont(hintFont);
     autoDeleteAppImgSrcHint->setWordWrap(true);
-    autoDeleteAppImgSrcHint->setContentsMargins(24, 0, 0, 0);
+    autoDeleteAppImgSrcHint->setContentsMargins(checkIndent, 0, 0, 0);
     autoDeleteAppImgSrcHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
-    appImagesLayout->addWidget(autoDeleteAppImgSrcHint);
+    addSettingPair(appImagesLayout, autoDeleteAppImgSrcCheck, autoDeleteAppImgSrcHint);
 
     auto *appImgDivider = new QFrame(appImagesBox);
     appImgDivider->setFrameShape(QFrame::NoFrame);
@@ -1763,14 +1788,13 @@ void MainWindow::onSettings()
 
     auto *autoTranslateAppImgCheck = new QCheckBox(appImagesBox);
     autoTranslateAppImgCheck->setChecked(m_autoTranslateAppImages);
-    appImagesLayout->addWidget(autoTranslateAppImgCheck);
 
     auto *autoTranslateAppImgHint = new QLabel(appImagesBox);
     autoTranslateAppImgHint->setFont(hintFont);
     autoTranslateAppImgHint->setWordWrap(true);
-    autoTranslateAppImgHint->setContentsMargins(24, 0, 0, 0);
+    autoTranslateAppImgHint->setContentsMargins(checkIndent, 0, 0, 0);
     autoTranslateAppImgHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
-    appImagesLayout->addWidget(autoTranslateAppImgHint);
+    addSettingPair(appImagesLayout, autoTranslateAppImgCheck, autoTranslateAppImgHint);
 
     contentLayout->addWidget(appImagesBox);
 
@@ -1779,19 +1803,18 @@ void MainWindow::onSettings()
     deletionBox->setObjectName(QStringLiteral("settingsCard"));
     deletionBox->setStyleSheet(cardStyle);
     auto *deletionLayout = new QVBoxLayout(deletionBox);
-    deletionLayout->setContentsMargins(12, 8, 12, 12);
-    deletionLayout->setSpacing(6);
+    deletionLayout->setContentsMargins(14, 10, 14, 12);
+    deletionLayout->setSpacing(10);
 
     auto *alwaysPermCheck = new QCheckBox(deletionBox);
     alwaysPermCheck->setChecked(m_alwaysPermanentDelete);
-    deletionLayout->addWidget(alwaysPermCheck);
 
     auto *alwaysPermHint = new QLabel(deletionBox);
     alwaysPermHint->setFont(hintFont);
     alwaysPermHint->setWordWrap(true);
-    alwaysPermHint->setContentsMargins(24, 0, 0, 0);
+    alwaysPermHint->setContentsMargins(checkIndent, 0, 0, 0);
     alwaysPermHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
-    deletionLayout->addWidget(alwaysPermHint);
+    addSettingPair(deletionLayout, alwaysPermCheck, alwaysPermHint);
 
     contentLayout->addWidget(deletionBox);
 
@@ -1800,8 +1823,8 @@ void MainWindow::onSettings()
     updatesBox->setObjectName(QStringLiteral("settingsCard"));
     updatesBox->setStyleSheet(cardStyle);
     auto *updatesLayout = new QVBoxLayout(updatesBox);
-    updatesLayout->setContentsMargins(12, 8, 12, 12);
-    updatesLayout->setSpacing(8);
+    updatesLayout->setContentsMargins(14, 10, 14, 12);
+    updatesLayout->setSpacing(10);
 
     auto *updatesRow = new QHBoxLayout();
     updatesRow->setContentsMargins(0, 0, 0, 0);
@@ -1815,14 +1838,18 @@ void MainWindow::onSettings()
     checkNowBtn->setIconSize(QSize(16, 16));
     checkNowBtn->setMinimumHeight(28);
     updatesRow->addWidget(checkNowBtn, 0, Qt::AlignVCenter);
-    updatesLayout->addLayout(updatesRow);
+    auto *updatesGroup = new QVBoxLayout();
+    updatesGroup->setContentsMargins(0, 0, 0, 0);
+    updatesGroup->setSpacing(2);
+    updatesGroup->addLayout(updatesRow);
 
     auto *autoUpdateHint = new QLabel(updatesBox);
     autoUpdateHint->setFont(hintFont);
     autoUpdateHint->setWordWrap(true);
-    autoUpdateHint->setContentsMargins(24, 0, 0, 0);
+    autoUpdateHint->setContentsMargins(checkIndent, 0, 0, 0);
     autoUpdateHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
-    updatesLayout->addWidget(autoUpdateHint);
+    updatesGroup->addWidget(autoUpdateHint);
+    updatesLayout->addLayout(updatesGroup);
 
     auto *updateStatusWidget = new KMessageWidget(updatesBox);
     updateStatusWidget->setWordWrap(true);
@@ -1878,8 +1905,17 @@ void MainWindow::onSettings()
             .arg(redCol.blue())
             .arg(redText));
     auto *dangerLayout = new QVBoxLayout(dangerBox);
-    dangerLayout->setContentsMargins(12, 8, 12, 12);
-    dangerLayout->setSpacing(6);
+    dangerLayout->setContentsMargins(14, 10, 14, 12);
+    dangerLayout->setSpacing(10);
+
+    auto addDangerPair = [](QVBoxLayout *parentLayout, QHBoxLayout *headerRow, QLabel *hint) {
+        auto *pair = new QVBoxLayout();
+        pair->setContentsMargins(0, 0, 0, 0);
+        pair->setSpacing(4);
+        pair->addLayout(headerRow);
+        pair->addWidget(hint);
+        parentLayout->addLayout(pair);
+    };
 
     auto *dangerCheckRow = new QHBoxLayout();
     dangerCheckRow->setContentsMargins(0, 0, 0, 0);
@@ -1895,14 +1931,13 @@ void MainWindow::onSettings()
     auto *skipConfirmCheck = new QCheckBox(dangerBox);
     skipConfirmCheck->setChecked(m_skipConfirmDialogs);
     dangerCheckRow->addWidget(skipConfirmCheck, 1, Qt::AlignVCenter);
-    dangerLayout->addLayout(dangerCheckRow);
 
     auto *skipConfirmHint = new QLabel(dangerBox);
     skipConfirmHint->setFont(hintFont);
     skipConfirmHint->setWordWrap(true);
     skipConfirmHint->setContentsMargins(28, 0, 0, 0);
     skipConfirmHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(redText));
-    dangerLayout->addWidget(skipConfirmHint);
+    addDangerPair(dangerLayout, dangerCheckRow, skipConfirmHint);
 
     auto *dangerDivider = new QFrame(dangerBox);
     dangerDivider->setFrameShape(QFrame::NoFrame);
@@ -1928,14 +1963,13 @@ void MainWindow::onSettings()
     auto *dangerSysCheck = new QCheckBox(dangerBox);
     dangerSysCheck->setChecked(m_includeDangerousSystem);
     dangerSysRow->addWidget(dangerSysCheck, 1, Qt::AlignVCenter);
-    dangerLayout->addLayout(dangerSysRow);
 
     auto *dangerSysHint = new QLabel(dangerBox);
     dangerSysHint->setFont(hintFont);
     dangerSysHint->setWordWrap(true);
     dangerSysHint->setContentsMargins(28, 0, 0, 0);
     dangerSysHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(redText));
-    dangerLayout->addWidget(dangerSysHint);
+    addDangerPair(dangerLayout, dangerSysRow, dangerSysHint);
 
     auto *dangerSecDivider = new QFrame(dangerBox);
     dangerSecDivider->setFrameShape(QFrame::NoFrame);
@@ -1961,14 +1995,13 @@ void MainWindow::onSettings()
     auto *disableXbpsSecCheck = new QCheckBox(dangerBox);
     disableXbpsSecCheck->setChecked(!m_xbpsSecurityAuditEnabled);
     dangerSecRow->addWidget(disableXbpsSecCheck, 1, Qt::AlignVCenter);
-    dangerLayout->addLayout(dangerSecRow);
 
     auto *disableXbpsSecHint = new QLabel(dangerBox);
     disableXbpsSecHint->setFont(hintFont);
     disableXbpsSecHint->setWordWrap(true);
     disableXbpsSecHint->setContentsMargins(28, 0, 0, 0);
     disableXbpsSecHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(redText));
-    dangerLayout->addWidget(disableXbpsSecHint);
+    addDangerPair(dangerLayout, dangerSecRow, disableXbpsSecHint);
 
     auto *dangerSvcDivider = new QFrame(dangerBox);
     dangerSvcDivider->setFrameShape(QFrame::NoFrame);
@@ -1994,14 +2027,13 @@ void MainWindow::onSettings()
     auto *allowProtectedSvcCheck = new QCheckBox(dangerBox);
     allowProtectedSvcCheck->setChecked(m_allowProtectedRunitServices);
     dangerSvcRow->addWidget(allowProtectedSvcCheck, 1, Qt::AlignVCenter);
-    dangerLayout->addLayout(dangerSvcRow);
 
     auto *allowProtectedSvcHint = new QLabel(dangerBox);
     allowProtectedSvcHint->setFont(hintFont);
     allowProtectedSvcHint->setWordWrap(true);
     allowProtectedSvcHint->setContentsMargins(28, 0, 0, 0);
     allowProtectedSvcHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(redText));
-    dangerLayout->addWidget(allowProtectedSvcHint);
+    addDangerPair(dangerLayout, dangerSvcRow, allowProtectedSvcHint);
 
     auto *dangerFactoryDivider = new QFrame(dangerBox);
     dangerFactoryDivider->setFrameShape(QFrame::NoFrame);
@@ -2030,14 +2062,13 @@ void MainWindow::onSettings()
         QStringLiteral("QLabel#dangerFactoryTitle { color: %1; font-weight: 600; background: transparent; }")
             .arg(redText));
     dangerFactoryRow->addWidget(dangerFactoryTitle, 1, Qt::AlignVCenter);
-    dangerLayout->addLayout(dangerFactoryRow);
 
     auto *dangerFactoryHint = new QLabel(dangerBox);
     dangerFactoryHint->setFont(hintFont);
     dangerFactoryHint->setWordWrap(true);
     dangerFactoryHint->setContentsMargins(28, 0, 0, 0);
     dangerFactoryHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(redText));
-    dangerLayout->addWidget(dangerFactoryHint);
+    addDangerPair(dangerLayout, dangerFactoryRow, dangerFactoryHint);
 
     auto *dangerFactoryBtnRow = new QHBoxLayout();
     dangerFactoryBtnRow->setContentsMargins(28, 4, 0, 0);
@@ -2145,7 +2176,7 @@ void MainWindow::onSettings()
         langLabel->setText(tr("Interface language"));
         langCombo->setToolTip(tr("Interface language"));
         autoRefreshCheck->setText(tr("Automatic refresh && analysis"));
-        intervalLabel->setText(tr("Refresh interval"));
+        intervalLabel->setText(tr("Refresh interval:"));
         {
             const QSignalBlocker unitBlocker(intervalUnitCombo);
             intervalUnitCombo->setItemText(0, tr("Seconds"));
@@ -2155,13 +2186,13 @@ void MainWindow::onSettings()
             tr("Automatically re-analyze installed apps, running processes, and orphan leftovers at the selected interval. When disabled, refresh manually with Analyze & Refresh (F5)."));
         showTerminalCheck->setText(tr("Show terminal apps"));
         showTerminalHint->setText(
-            tr("Include Terminal=true entries from Kickoff (such as btop++, nvtop, htop, and other CLI tools). Hidden by default."));
+            tr("Include Terminal=true apps (btop++, nvtop, htop, and other CLI tools). Hidden by default."));
         hideDevLibCheck->setText(tr("Hide development, 32-bit && library packages in XBPS Manager"));
         hideDevLibHint->setText(
-            tr("Filter out -devel, -dbg, -32bit, -doc, and lib* packages from the XBPS package list (keeps apps like LibreOffice and LibreWolf)."));
+            tr("Filter out -devel, -dbg, -32bit, -doc, and lib* packages (keeps apps like LibreOffice and LibreWolf)."));
         hideRunitTemplatesCheck->setText(tr("Hide agetty-* && template services in Services"));
         hideRunitTemplatesHint->setText(
-            tr("Hide virtual console TTY services (agetty-*) and helper templates from the Services tab unless they have active warnings or issues."));
+            tr("Hide TTY console services (agetty-*) and helper templates unless they have active warnings or issues."));
         muteUiSoundsCheck->setText(tr("Mute internal UI sounds"));
         muteUiSoundsHint->setText(
             tr("Disable KDE Ocean notification, confirmation, and startup sounds inside Nexoid."));
@@ -2545,12 +2576,19 @@ void MainWindow::onSettings()
 }
 
 bool MainWindow::confirmFactoryResetNexoidDialog(QWidget *parent,
-                                                 const QVector<NexoidResetTarget> &targets) const
+                                                 const QVector<NexoidResetTarget> &targets,
+                                                 const QStringList &nexoidXbpsPackages,
+                                                 bool *removeXbpsPackagesOut) const
 {
+    if (removeXbpsPackagesOut) {
+        *removeXbpsPackagesOut = false;
+    }
+
     const bool dark = palette().color(QPalette::Window).lightness() < 128;
     const QColor redCol = m_critColor;
     const QString redText = dark ? QStringLiteral("#ff7b86") : QStringLiteral("#b51f2d");
     const QString baseBg = palette().color(QPalette::Base).name();
+    const QString cardBg = dark ? QStringLiteral("#232629") : QStringLiteral("#eef1f4");
     const QString borderCol = dark ? QStringLiteral("#3b4045") : QStringLiteral("#c4cbd2");
 
     ConfirmDialog dlg(parent ? parent : const_cast<MainWindow *>(this));
@@ -2566,10 +2604,10 @@ bool MainWindow::confirmFactoryResetNexoidDialog(QWidget *parent,
     QFont monoFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     monoFont.setPointSizeF(qMax(8.5, monoFont.pointSizeF() - 0.5));
 
-    // Collect display lines up front so the dialog and inventory card size dynamically
-    // to fit every item cleanly without scrollbars.
+    // Collect display lines up front and size dynamically so every inventory entry
+    // fits cleanly on a single line without awkward mid-sentence wrapping.
     qint64 totalBytes = 0;
-    bool needsSudo = false;
+    bool needsSudoForAppImg = false;
     QStringList lines;
     lines.reserve(targets.size());
     const QFontMetrics monoFm(monoFont);
@@ -2577,15 +2615,19 @@ bool MainWindow::confirmFactoryResetNexoidDialog(QWidget *parent,
     for (const NexoidResetTarget &t : targets) {
         totalBytes += t.sizeBytes;
         if (t.requiresRoot) {
-            needsSudo = true;
+            needsSudoForAppImg = true;
         }
-        const QString line = QStringLiteral("• %1  (%2) — %3")
+        const QString line = QStringLiteral("• %1 (%2) — %3")
                                  .arg(displayHomePath(t.path), formatSize(t.sizeBytes), t.label);
         maxLinePx = qMax(maxLinePx, monoFm.horizontalAdvance(line));
         lines.append(line);
     }
 
-    const int preferredContentW = qBound(600, maxLinePx + 26, 780);
+    const QFontMetrics regFm(dlg.font());
+    const int sudoNoteMaxPx = qMax(
+        regFm.horizontalAdvance(tr("Note: Removing /nexoidappimg and uninstalling XBPS packages requires your sudo password after confirming.")),
+        regFm.horizontalAdvance(tr("Note: Removing /nexoidappimg requires your sudo password after confirming.")));
+    const int preferredContentW = qBound(680, qMax(maxLinePx + 52, sudoNoteMaxPx + 12), 980);
     int dialogWidth = 0;
     auto *layout = setupConfirmDialog(dlg, dialogWidth, preferredContentW);
     const int contentW = confirmDialogContentWidth(dialogWidth);
@@ -2601,7 +2643,7 @@ bool MainWindow::confirmFactoryResetNexoidDialog(QWidget *parent,
 
     auto *hdrCol = new QVBoxLayout();
     hdrCol->setContentsMargins(0, 0, 0, 0);
-    hdrCol->setSpacing(2);
+    hdrCol->setSpacing(4);
 
     auto *title = new QLabel(tr("Delete ALL Nexoid data and restore factory defaults?"), &dlg);
     title->setFont(titleFont);
@@ -2610,7 +2652,7 @@ bool MainWindow::confirmFactoryResetNexoidDialog(QWidget *parent,
     hdrCol->addWidget(title, 0, Qt::AlignLeft);
 
     auto *sub = new QLabel(
-        tr("This permanently erases every configuration, database, cache, backup archive, desktop launcher, and installed AppImage managed by Nexoid. The Nexoid program itself remains installed. After deleting everything, Nexoid will refresh KDE Plasma and close automatically."),
+        tr("This permanently erases all Nexoid settings, databases, caches, backups, desktop launchers, and installed AppImages, then refreshes KDE Plasma and closes Nexoid. The Nexoid program itself remains installed."),
         &dlg);
     applyMutedPalette(sub);
     fixWrappedLabelHeight(sub, headerTextW);
@@ -2620,7 +2662,7 @@ bool MainWindow::confirmFactoryResetNexoidDialog(QWidget *parent,
     hdrRow->addStretch(1);
     layout->addLayout(hdrRow);
 
-    // Live non-scrollable inventory card that expands dynamically to fit all items
+    // Live non-scrollable inventory card that fits every item on one crisp line
     auto *listHeader = new QLabel(
         targets.isEmpty()
             ? tr("No Nexoid files found on disk — only in-memory settings will be reset:")
@@ -2644,10 +2686,10 @@ bool MainWindow::confirmFactoryResetNexoidDialog(QWidget *parent,
                        "}")
             .arg(baseBg, borderCol));
     auto *boxLayout = new QVBoxLayout(listBox);
-    boxLayout->setContentsMargins(10, 8, 10, 8);
+    boxLayout->setContentsMargins(12, 8, 12, 8);
     boxLayout->setSpacing(4);
 
-    const int cardInnerW = qMax(260, contentW - 22);
+    const int cardInnerW = qMax(260, contentW - 26);
     const QStringList displayLines = lines.isEmpty() ? QStringList{tr("(None found on disk)")} : lines;
     for (const QString &ln : displayLines) {
         auto *itemLbl = new QLabel(ln, listBox);
@@ -2663,13 +2705,94 @@ bool MainWindow::confirmFactoryResetNexoidDialog(QWidget *parent,
     }
     layout->addWidget(listBox);
 
-    if (needsSudo) {
-        auto *sudoNote = new QLabel(
-            tr("Note: Removing the /nexoidappimg root directory requires your sudo password after confirming."),
-            &dlg);
-        applyMutedPalette(sudoNote);
-        fixWrappedLabelHeight(sudoNote, contentW);
-        layout->addWidget(sudoNote);
+    // Optional: also uninstall XBPS packages that were installed through Nexoid
+    auto *xbpsCard = new QFrame(&dlg);
+    xbpsCard->setObjectName(QStringLiteral("factoryResetXbpsCard"));
+    xbpsCard->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    xbpsCard->setStyleSheet(
+        QStringLiteral("QFrame#factoryResetXbpsCard {"
+                       " background-color: %1;"
+                       " border: 1px solid %2;"
+                       " border-radius: 5px;"
+                       "}")
+            .arg(cardBg, borderCol));
+    auto *xbpsLayout = new QVBoxLayout(xbpsCard);
+    xbpsLayout->setContentsMargins(12, 8, 12, 8);
+    xbpsLayout->setSpacing(4);
+
+    const bool hasXbpsPkgs = !nexoidXbpsPackages.isEmpty();
+    auto *removeXbpsCheck = new QCheckBox(
+        hasXbpsPkgs
+            ? tr("Also uninstall %1 XBPS package(s) installed via Nexoid (xbps-remove -Ry)")
+                  .arg(nexoidXbpsPackages.size())
+            : tr("Also uninstall XBPS packages installed via Nexoid"),
+        xbpsCard);
+    removeXbpsCheck->setChecked(false);
+    removeXbpsCheck->setEnabled(hasXbpsPkgs);
+    removeXbpsCheck->setStyleSheet(QStringLiteral("QCheckBox { background: transparent; font-weight: 600; }"));
+    xbpsLayout->addWidget(removeXbpsCheck);
+
+    removeXbpsCheck->ensurePolished();
+    QStyleOptionButton cbOpt;
+    cbOpt.initFrom(removeXbpsCheck);
+    const int xbpsIndent = qBound(
+        20,
+        removeXbpsCheck->style()->subElementRect(QStyle::SE_CheckBoxContents, &cbOpt, removeXbpsCheck).left(),
+        36);
+
+    if (hasXbpsPkgs) {
+        const QString fullList = nexoidXbpsPackages.join(QStringLiteral(", "));
+        const QString previewList = nexoidXbpsPackages.size() > 12
+            ? tr("%1, +%2 more").arg(nexoidXbpsPackages.mid(0, 12).join(QStringLiteral(", "))).arg(nexoidXbpsPackages.size() - 12)
+            : fullList;
+        auto *pkgsLbl = new QLabel(tr("Packages: %1").arg(previewList), xbpsCard);
+        pkgsLbl->setFont(monoFont);
+        pkgsLbl->setTextFormat(Qt::PlainText);
+        pkgsLbl->setToolTip(fullList);
+        pkgsLbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        pkgsLbl->setContentsMargins(xbpsIndent, 0, 0, 0);
+        applyMutedPalette(pkgsLbl);
+        fixWrappedLabelHeight(pkgsLbl, cardInnerW);
+        xbpsLayout->addWidget(pkgsLbl);
+    } else {
+        auto *noneLbl = new QLabel(
+            tr("No removable XBPS packages installed via Nexoid were detected."),
+            xbpsCard);
+        noneLbl->setContentsMargins(xbpsIndent, 0, 0, 0);
+        applyMutedPalette(noneLbl);
+        fixWrappedLabelHeight(noneLbl, cardInnerW);
+        xbpsLayout->addWidget(noneLbl);
+    }
+
+    layout->addWidget(xbpsCard);
+
+    auto *sudoNote = new QLabel(&dlg);
+    applyMutedPalette(sudoNote);
+    auto updateSudoNote = [&]() {
+        const bool xbpsSelected = removeXbpsCheck && removeXbpsCheck->isChecked();
+        if (needsSudoForAppImg && xbpsSelected) {
+            sudoNote->setText(tr("Note: Removing /nexoidappimg and uninstalling XBPS packages requires your sudo password after confirming."));
+            sudoNote->setVisible(true);
+        } else if (needsSudoForAppImg) {
+            sudoNote->setText(tr("Note: Removing /nexoidappimg requires your sudo password after confirming."));
+            sudoNote->setVisible(true);
+        } else if (xbpsSelected) {
+            sudoNote->setText(tr("Note: Uninstalling XBPS packages requires your sudo password after confirming."));
+            sudoNote->setVisible(true);
+        } else {
+            sudoNote->setVisible(false);
+        }
+        if (sudoNote->isVisible()) {
+            fixWrappedLabelHeight(sudoNote, contentW);
+        }
+    };
+    updateSudoNote();
+    layout->addWidget(sudoNote);
+    if (removeXbpsCheck) {
+        connect(removeXbpsCheck, &QCheckBox::toggled, &dlg, [&]() {
+            updateSudoNote();
+            fitDialogToContent(dlg, dialogWidth);
+        });
     }
 
     // Explicit typed confirmation guard (never bypassed even if Skip Confirmations is active)
@@ -2738,6 +2861,118 @@ bool MainWindow::confirmFactoryResetNexoidDialog(QWidget *parent,
 
     fitDialogToContent(dlg, dialogWidth);
     typeEdit->setFocus();
+    if (dlg.exec() != QDialog::Accepted) {
+        return false;
+    }
+    if (removeXbpsPackagesOut) {
+        *removeXbpsPackagesOut = (removeXbpsCheck && removeXbpsCheck->isChecked());
+    }
+    return true;
+}
+
+bool MainWindow::confirmFactoryResetFinalDialog(QWidget *parent,
+                                                int targetCount,
+                                                const QStringList &xbpsPackagesToRemove) const
+{
+    const bool dark = palette().color(QPalette::Window).lightness() < 128;
+    const QColor redCol = m_critColor;
+    const QString redText = dark ? QStringLiteral("#ff7b86") : QStringLiteral("#b51f2d");
+
+    ConfirmDialog dlg(parent ? parent : const_cast<MainWindow *>(this));
+    dlg.setWindowTitle(tr("Final Confirmation"));
+    dlg.setWindowIcon(windowIcon());
+    UiSound::play(UiSound::Cue::Warning);
+
+    QFont titleFont = dlg.font();
+    titleFont.setBold(true);
+    titleFont.setPointSizeF(titleFont.pointSizeF() + 1.5);
+
+    int dialogWidth = 0;
+    auto *layout = setupConfirmDialog(dlg, dialogWidth, 560);
+    const int contentW = confirmDialogContentWidth(dialogWidth);
+    const int headerTextW = contentW - 50;
+
+    auto *hdrRow = new QHBoxLayout();
+    hdrRow->setContentsMargins(0, 0, 0, 0);
+    hdrRow->setSpacing(10);
+    hdrRow->addWidget(
+        makeDialogHeaderIcon(&dlg, QStringLiteral("dialog-warning"), dlg.devicePixelRatioF()),
+        0,
+        Qt::AlignLeft | Qt::AlignTop);
+
+    auto *hdrCol = new QVBoxLayout();
+    hdrCol->setContentsMargins(0, 0, 0, 0);
+    hdrCol->setSpacing(5);
+
+    auto *title = new QLabel(tr("Are you really sure you want to reset Nexoid?"), &dlg);
+    title->setFont(titleFont);
+    title->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(redText));
+    fixWrappedLabelHeight(title, headerTextW);
+    hdrCol->addWidget(title, 0, Qt::AlignLeft);
+
+    QString bodyText;
+    if (!xbpsPackagesToRemove.isEmpty()) {
+        const QString pkgPreview = xbpsPackagesToRemove.size() > 8
+            ? tr("%1, +%2 more").arg(xbpsPackagesToRemove.mid(0, 8).join(QStringLiteral(", "))).arg(xbpsPackagesToRemove.size() - 8)
+            : xbpsPackagesToRemove.join(QStringLiteral(", "));
+        bodyText = tr("This action cannot be undone: %1 Nexoid item(s) and %2 XBPS package(s) installed via Nexoid (%3) will be permanently removed, then KDE Plasma will refresh and Nexoid will close.")
+                       .arg(targetCount)
+                       .arg(xbpsPackagesToRemove.size())
+                       .arg(pkgPreview);
+    } else {
+        bodyText = tr("This action cannot be undone: all %1 Nexoid item(s) listed previously will be permanently erased, then KDE Plasma will refresh and Nexoid will close.")
+                       .arg(targetCount);
+    }
+    auto *body = new QLabel(bodyText, &dlg);
+    applyMutedPalette(body);
+    fixWrappedLabelHeight(body, headerTextW);
+    hdrCol->addWidget(body, 0, Qt::AlignLeft);
+
+    hdrRow->addLayout(hdrCol);
+    hdrRow->addStretch(1);
+    layout->addLayout(hdrRow);
+
+    auto *btnRow = new QHBoxLayout();
+    btnRow->setContentsMargins(0, 4, 0, 0);
+    btnRow->setSpacing(8);
+    btnRow->addStretch(1);
+
+    auto *cancelBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("dialog-cancel")), tr("Cancel"), &dlg);
+    cancelBtn->setDefault(true);
+
+    auto *yesBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-delete")), tr("Yes, Reset Nexoid"), &dlg);
+    yesBtn->setObjectName(QStringLiteral("factoryResetFinalBtn"));
+    yesBtn->setStyleSheet(
+        QStringLiteral("QPushButton#factoryResetFinalBtn {"
+                       "  background-color: rgba(%1, %2, %3, 55);"
+                       "  color: %4;"
+                       "  border: 1px solid rgba(%1, %2, %3, 195);"
+                       "  border-radius: 4px;"
+                       "  padding: 5px 14px;"
+                       "  font-weight: 600;"
+                       "}"
+                       "QPushButton#factoryResetFinalBtn:hover {"
+                       "  background-color: rgba(%1, %2, %3, 205);"
+                       "  border: 1px solid %5;"
+                       "  color: #ffffff;"
+                       "}"
+                       "QPushButton#factoryResetFinalBtn:pressed {"
+                       "  background-color: %5;"
+                       "  color: #ffffff;"
+                       "}")
+            .arg(redCol.red())
+            .arg(redCol.green())
+            .arg(redCol.blue())
+            .arg(redText, redCol.name()));
+
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(yesBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+
+    btnRow->addWidget(cancelBtn);
+    btnRow->addWidget(yesBtn);
+    pinConfirmDialogButtons(dlg, btnRow);
+
+    fitDialogToContent(dlg, dialogWidth);
     return dlg.exec() == QDialog::Accepted;
 }
 
@@ -2757,22 +2992,80 @@ bool MainWindow::performFactoryResetNexoid(QWidget *parent)
     }
 
     const QVector<NexoidResetTarget> targets = ResetEngine::collectNexoidFactoryResetTargets();
-    if (!confirmFactoryResetNexoidDialog(parent, targets)) {
+
+    // Detect currently installed, removable XBPS packages tracked in Nexoid's install history
+    QStringList nexoidXbpsPackages;
+    const QHash<QString, NexoidInstalledRecord> history = XbpsInstallHistory::load();
+    if (!history.isEmpty()) {
+        QSet<QString> installedSet;
+        const QString xbpsQuery = QStandardPaths::findExecutable(QStringLiteral("xbps-query"));
+        if (!xbpsQuery.isEmpty()) {
+            QProcess proc;
+            proc.start(xbpsQuery, {QStringLiteral("-l")});
+            if (proc.waitForFinished(8000) && proc.exitCode() == 0) {
+                const QString out = QString::fromUtf8(proc.readAllStandardOutput());
+                for (const QString &raw : out.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                    const QStringList cols = raw.simplified().split(QLatin1Char(' '));
+                    if (cols.size() >= 2 && cols[0] == QLatin1String("ii")) {
+                        QString pkgName, pkgVer;
+                        XbpsRepoEngine::splitPkgVer(cols[1], &pkgName, &pkgVer);
+                        if (!pkgName.isEmpty()) {
+                            installedSet.insert(pkgName);
+                        }
+                    }
+                }
+            }
+        }
+        for (auto it = history.constBegin(); it != history.constEnd(); ++it) {
+            const QString &pkg = it.key();
+            if (!installedSet.contains(pkg)) {
+                continue;
+            }
+            DesktopAppInfo probe;
+            probe.desktopId = pkg;
+            probe.name = pkg;
+            probe.xbpsPackage = pkg;
+            probe.origin = AppOrigin::Native;
+            if (!UninstallEngine::isProtectedFromUninstall(probe, nullptr, false)) {
+                nexoidXbpsPackages.append(pkg);
+            }
+        }
+        nexoidXbpsPackages.sort(Qt::CaseInsensitive);
+    }
+
+    bool removeXbpsPackages = false;
+    if (!confirmFactoryResetNexoidDialog(parent, targets, nexoidXbpsPackages, &removeXbpsPackages)) {
         return false;
     }
 
-    // Request sudo up front ONLY if /nexoidappimg requires root to remove its root directory
-    bool needsSudo = false;
+    const QStringList xbpsToRemove = removeXbpsPackages ? nexoidXbpsPackages : QStringList();
+
+    // Second final confirmation guard before executing any deletion or sudo prompt
+    if (!confirmFactoryResetFinalDialog(parent, targets.size(), xbpsToRemove)) {
+        return false;
+    }
+
+    // Request sudo up front if /nexoidappimg or XBPS package removal requires root
+    bool needsSudoForAppImg = false;
     for (const NexoidResetTarget &t : targets) {
         if (t.requiresRoot) {
-            needsSudo = true;
+            needsSudoForAppImg = true;
             break;
         }
     }
+    const bool needsSudo = needsSudoForAppImg || !xbpsToRemove.isEmpty();
 
     QString sudoPassword;
     if (needsSudo) {
-        if (!promptSudoPasswordForAction(tr("to completely remove /nexoidappimg"), &sudoPassword)) {
+        QString sudoAction;
+        if (needsSudoForAppImg && !xbpsToRemove.isEmpty()) {
+            sudoAction = tr("to remove /nexoidappimg and uninstall %1 XBPS package(s)").arg(xbpsToRemove.size());
+        } else if (!xbpsToRemove.isEmpty()) {
+            sudoAction = tr("to uninstall %1 XBPS package(s) installed via Nexoid").arg(xbpsToRemove.size());
+        } else {
+            sudoAction = tr("to completely remove /nexoidappimg");
+        }
+        if (!promptSudoPasswordForAction(sudoAction, &sudoPassword)) {
             showMessage(KMessageWidget::Information,
                         tr("Factory reset cancelled — no Nexoid files were deleted."),
                         true);
@@ -2795,6 +3088,29 @@ bool MainWindow::performFactoryResetNexoid(QWidget *parent)
         parent->setEnabled(false);
     }
 
+    bool xbpsDesktopRemoved = false;
+    if (!xbpsToRemove.isEmpty()) {
+        QEventLoop xbpsLoop;
+        XbpsActionResult xbpsResult;
+        QString pwCopy = sudoPassword;
+        QThread *xbpsThread = QThread::create([xbpsToRemove, pwCopy, &xbpsResult]() mutable {
+            XbpsRemoveOptions rmOpts;
+            rmOpts.removeUnusedDeps = true;
+            rmOpts.removeUserConfigs = false;
+            rmOpts.cleanEmptyDirs = true;
+            rmOpts.allowProtectedSystem = false;
+            rmOpts.triggerRefreshApps = false;
+            xbpsResult = XbpsRepoEngine::removePackages(xbpsToRemove, rmOpts, pwCopy);
+            pwCopy.fill(QChar::Null);
+        });
+        pwCopy.fill(QChar::Null);
+        connect(xbpsThread, &QThread::finished, &xbpsLoop, &QEventLoop::quit);
+        connect(xbpsThread, &QThread::finished, xbpsThread, &QObject::deleteLater);
+        xbpsThread->start();
+        xbpsLoop.exec();
+        xbpsDesktopRemoved = xbpsResult.desktopRefreshRecommended || !xbpsResult.detectedDesktopFiles.isEmpty();
+    }
+
     const NexoidFactoryResetReport report =
         ResetEngine::executeNexoidFactoryReset(targets, sudoPassword);
     sudoPassword.fill(QChar::Null);
@@ -2806,7 +3122,7 @@ bool MainWindow::performFactoryResetNexoid(QWidget *parent)
 
     // Run full built-in KDE Plasma refresh (icon caches, desktop DB, ksycoca6, kded6 & plasmashell)
     // on a worker thread while keeping the Wayland event loop alive, then close Nexoid automatically.
-    const bool desktopFilesRemoved = report.desktopFilesRemoved;
+    const bool desktopFilesRemoved = report.desktopFilesRemoved || xbpsDesktopRemoved;
     QEventLoop refreshLoop;
     QThread *refreshThread = QThread::create([desktopFilesRemoved]() {
         if (KdeRefreshEngine::canRefreshInCurrentSession()) {
@@ -2995,7 +3311,7 @@ void MainWindow::onAbout()
     configureFixedDialogChrome(dialog);
     dialog.setWindowTitle(tr("About Nexoid"));
     dialog.setWindowIcon(windowIcon());
-    int targetWidth = 568;
+    int targetWidth = 588;
     int targetHeight = 560;
     if (QScreen *scr = screen()) {
         const QRect avail = scr->availableGeometry();

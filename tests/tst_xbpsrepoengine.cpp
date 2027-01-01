@@ -427,6 +427,121 @@ private slots:
         // Self-dependency is ignored.
         QVERIFY(!rev.contains(QStringLiteral("selfpkg")));
     }
+
+    void testInstallProgressTrackerFullLifecycle()
+    {
+        XbpsInstallPlan plan;
+        plan.allowed = true;
+        XbpsInstallPreviewItem item1;
+        item1.pkgver = QStringLiteral("fastfetch-2.72.0_1");
+        item1.action = QStringLiteral("install");
+        item1.downloadBytes = 1000LL * 1024; // 1000 KB
+        XbpsInstallPreviewItem item2;
+        item2.pkgver = QStringLiteral("yyjson-0.13.0_1");
+        item2.action = QStringLiteral("install");
+        item2.downloadBytes = 1000LL * 1024; // 1000 KB
+        plan.items = {item1, item2};
+        plan.totalDownloadBytes = 2000LL * 1024;
+
+        XbpsInstallProgressTracker tracker(plan, true, true, 2);
+        XbpsProgressInfo info;
+
+        // 1. ANSI stripping & archive name extraction
+        QCOMPARE(XbpsInstallProgressTracker::stripAnsiSequences(QStringLiteral("hello\x1B[K world")),
+                 QStringLiteral("hello world"));
+        QCOMPARE(XbpsInstallProgressTracker::extractPkgVerFromArchiveName(
+                     QStringLiteral("fastfetch-2.72.0_1.x86_64.xbps")),
+                 QStringLiteral("fastfetch-2.72.0_1"));
+        QCOMPARE(XbpsInstallProgressTracker::extractPkgVerFromArchiveName(
+                     QStringLiteral("void-artwork-20250101_1.noarch.xbps.sig2")),
+                 QStringLiteral("void-artwork-20250101_1"));
+
+        // 2. Sync repositories
+        QVERIFY(tracker.feedLine(
+            QStringLiteral("[*] Updating repository `https://repo-fastly.voidlinux.org/current' ..."), &info));
+        QCOMPARE(info.stage, XbpsProgressStage::SyncingRepos);
+        QCOMPARE(info.currentPackage, QStringLiteral("current"));
+        QCOMPARE(info.itemIndex, 1);
+        QCOMPARE(info.itemCount, 2);
+        QVERIFY(info.percent >= 0 && info.percent <= 6);
+
+        QVERIFY(tracker.feedLine(
+            QStringLiteral("x86_64-repodata: [1.8MB 50%] 2.4MB/s ETA: 00m01s"), &info));
+        QCOMPARE(info.stage, XbpsProgressStage::SyncingRepos);
+        QCOMPARE(info.speedText, QStringLiteral("2.4MB/s"));
+        QCOMPARE(info.etaText, QStringLiteral("00m01s"));
+
+        // 3. Transaction counts & download header
+        QVERIFY(!tracker.feedLine(QStringLiteral("2 packages will be downloaded:"), &info));
+        QVERIFY(!tracker.feedLine(QStringLiteral("Size to download:              2MB"), &info));
+        QVERIFY(tracker.feedLine(QStringLiteral("[*] Downloading packages"), &info));
+        QCOMPARE(info.stage, XbpsProgressStage::Downloading);
+        const int pctAfterSync = info.percent;
+        QVERIFY(pctAfterSync >= 6);
+
+        // 4. Live download progress on package 1 (50% of 1000 KB out of 2000 KB = 25% of download phase)
+        QVERIFY(tracker.feedLine(
+            QStringLiteral("fastfetch-2.72.0_1.x86_64.xbps: [1000KB 50%] 3.2MB/s ETA: 00m02s"), &info));
+        QCOMPARE(info.stage, XbpsProgressStage::Downloading);
+        QCOMPARE(info.currentPackage, QStringLiteral("fastfetch-2.72.0_1"));
+        QCOMPARE(info.filePercent, 50);
+        QCOMPARE(info.itemIndex, 1);
+        QCOMPARE(info.itemCount, 2);
+        QCOMPARE(info.speedText, QStringLiteral("3.2MB/s"));
+        QCOMPARE(info.etaText, QStringLiteral("00m02s"));
+        const int pctMidPkg1 = info.percent;
+        QVERIFY(pctMidPkg1 > pctAfterSync);
+
+        // .sig2 downloads should not emit spurious package count bumps
+        QVERIFY(!tracker.feedLine(
+            QStringLiteral("fastfetch-2.72.0_1.x86_64.xbps.sig2: 512B [avg rate: 10MB/s]"), &info));
+
+        // 5. Package 1 complete + Package 2 complete
+        QVERIFY(tracker.feedLine(
+            QStringLiteral("fastfetch-2.72.0_1.x86_64.xbps: 1000KB [avg rate: 3.5MB/s]"), &info));
+        QCOMPARE(info.stage, XbpsProgressStage::Downloading);
+        QCOMPARE(info.filePercent, 100);
+        const int pctDonePkg1 = info.percent;
+        QVERIFY(pctDonePkg1 > pctMidPkg1);
+
+        QVERIFY(tracker.feedLine(
+            QStringLiteral("yyjson-0.13.0_1.x86_64.xbps: 1000KB [avg rate: 4.1MB/s]"), &info));
+        QCOMPARE(info.itemIndex, 2);
+        const int pctDonePkg2 = info.percent;
+        QVERIFY(pctDonePkg2 > pctDonePkg1);
+        QVERIFY(pctDonePkg2 <= 75);
+
+        // 6. Integrity verification + Security audit (Phase 2/3)
+        QVERIFY(tracker.feedLine(QStringLiteral("[*] Verifying package integrity"), &info));
+        QCOMPARE(info.stage, XbpsProgressStage::VerifyingIntegrity);
+        QVERIFY(info.percent >= pctDonePkg2);
+
+        const XbpsProgressInfo audit1 = tracker.makeSecurityAuditUpdate(1, 2, QStringLiteral("fastfetch-2.72.0_1"));
+        QCOMPARE(audit1.stage, XbpsProgressStage::SecurityAudit);
+        QCOMPARE(audit1.phaseIndex, 2);
+        QCOMPARE(audit1.phaseCount, 3);
+        const XbpsProgressInfo audit2 = tracker.makeSecurityAuditUpdate(2, 2, QStringLiteral("yyjson-0.13.0_1"));
+        QVERIFY(audit2.percent >= audit1.percent);
+
+        // 7. Unpacking & Configuring (Phase 3/3)
+        QVERIFY(tracker.feedLine(QStringLiteral("[*] Unpacking packages"), &info));
+        QCOMPARE(info.stage, XbpsProgressStage::Unpacking);
+        QCOMPARE(info.phaseIndex, 3);
+        QVERIFY(tracker.feedLine(QStringLiteral("fastfetch-2.72.0_1: unpacking ..."), &info));
+        QCOMPARE(info.currentPackage, QStringLiteral("fastfetch-2.72.0_1"));
+        const int pctUnpack = info.percent;
+        QVERIFY(pctUnpack >= audit2.percent);
+
+        QVERIFY(tracker.feedLine(QStringLiteral("fastfetch-2.72.0_1: configuring ..."), &info));
+        QCOMPARE(info.stage, XbpsProgressStage::Configuring);
+        QVERIFY(info.percent >= pctUnpack);
+
+        QVERIFY(tracker.feedLine(QStringLiteral("yyjson-0.13.0_1: installed successfully."), &info));
+        QVERIFY(info.percent >= pctUnpack && info.percent <= 99);
+
+        const XbpsProgressInfo finished = tracker.makeStageUpdate(XbpsProgressStage::Finished, QString(), 3);
+        QCOMPARE(finished.percent, 100);
+    }
 };
 
 QTEST_MAIN(TestXbpsRepoEngine)
