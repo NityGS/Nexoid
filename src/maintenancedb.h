@@ -40,6 +40,7 @@ struct MaintenanceExclusion {
 
     bool isPatternValid(QString *errorOut = nullptr) const;
     bool matches(const QString &text, ExclusionScope queryScope) const;
+    void precompileRegex() const;
     QString displayLabel(bool spanish) const;
     QString displayReason(bool spanish) const;
 
@@ -110,6 +111,7 @@ public:
 
     bool load(const QString &filePath = defaultStoragePath());
     bool save(const QString &filePath = defaultStoragePath()) const;
+    void detachAndPrecompile();
 
     static MaintenanceBackupInfo inspectBackup(const QString &backupPath);
     bool exportBackup(const QString &backupPath, QString *errorOut = nullptr) const;

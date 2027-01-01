@@ -13,7 +13,9 @@
 #include <KMessageWidget>
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 
 class KConfigGroup;
 class QAbstractButton;
@@ -31,6 +33,7 @@ class QStackedWidget;
 class QTabWidget;
 class QTextEdit;
 class QThread;
+class QTimer;
 class QTreeWidget;
 class QTreeWidgetItem;
 
@@ -317,7 +320,13 @@ private:
     bool m_updatingExclTree = false;
     bool m_dbLoaded = false;
     bool m_sysInfoLoaded = false;
+    struct PromptWakeup {
+        std::mutex mtx;
+        std::condition_variable cv;
+    };
+
     QTimer *m_filterRenderTimer = nullptr;
     QPointer<QThread> m_workerThread;
     std::shared_ptr<std::atomic_bool> m_cancelFlag;
+    std::shared_ptr<PromptWakeup> m_promptWakeup;
 };

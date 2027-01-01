@@ -36,7 +36,7 @@ jobs:
             VER="${GITHUB_REF#refs/tags/v}"
           else
             VER="$(sed -n 's/^project(Nexoid VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"
-            VER="${VER:-1.0.0}"
+            VER="${VER:-1.1.0}"
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
           echo "Resolved version: $VER"

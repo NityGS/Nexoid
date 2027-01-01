@@ -1120,6 +1120,12 @@ private:
     LoadingOverlayClock()
     {
         m_timer.setInterval(16);
+        if (QCoreApplication *app = QCoreApplication::instance()) {
+            connect(app, &QCoreApplication::aboutToQuit, this, [this]() {
+                m_timer.stop();
+                m_widgets.clear();
+            });
+        }
         connect(&m_timer, &QTimer::timeout, this, [this]() {
             if (m_widgets.isEmpty()) {
                 m_timer.stop();

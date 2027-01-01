@@ -1,5 +1,6 @@
 #include "runitserviceengine.h"
 
+#include <QByteArray>
 #include <QCoreApplication>
 #include <QDir>
 #include <QElapsedTimer>
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <unistd.h>
+#include <utility>
 
 namespace
 {
@@ -52,6 +54,7 @@ struct ProcStatInfo {
     qint64 ppid = 0;
     qint64 startTicks = -1;
     QString comm;
+    char state = '?';
     bool valid = false;
 };
 
@@ -91,7 +94,9 @@ ProcStatInfo parseProcStatFile(const QString &statPath)
         while (p < end && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
             ++p;
         }
-        if (fieldIdx == 1 || fieldIdx == 19) {
+        if (fieldIdx == 0 && tokStart < p) {
+            info.state = *tokStart;
+        } else if (fieldIdx == 1 || fieldIdx == 19) {
             qint64 val = 0;
             bool neg = false;
             const char *q = tokStart;
@@ -207,10 +212,10 @@ SubprocessResult runPrivilegedCommand(const QString &program,
         }
         actualProg = sudoPath;
         if (!sudoPassword.isEmpty()) {
-            actualArgs = QStringList{QStringLiteral("-S"), QStringLiteral("-p"), QString(), program} + args;
+            actualArgs = QStringList{QStringLiteral("-S"), QStringLiteral("-p"), QString(), QStringLiteral("--"), program} + args;
             writePassword = true;
         } else {
-            actualArgs = QStringList{QStringLiteral("-n"), program} + args;
+            actualArgs = QStringList{QStringLiteral("-n"), QStringLiteral("--"), program} + args;
         }
     } else if (!actualProg.startsWith(QLatin1Char('/'))) {
         const QString resolved = QStandardPaths::findExecutable(actualProg);
@@ -250,7 +255,7 @@ SubprocessResult runPrivilegedCommand(const QString &program,
         proc.waitForFinished(100);
     }
 
-    res.exitCode = proc.exitCode();
+    res.exitCode = (proc.exitStatus() == QProcess::NormalExit) ? proc.exitCode() : -1;
     res.stdOut = QString::fromUtf8(proc.readAllStandardOutput());
     res.stdErr = QString::fromUtf8(proc.readAllStandardError());
     return res;
@@ -735,6 +740,9 @@ QHash<QString, RunitServiceEngine::ProcRunsvSnapshot> RunitServiceEngine::scanPr
 
     // Match direct children of each runsv process (main supervised daemon + optional logger child).
     for (const ProcStatInfo &st : allStats) {
+        if (st.state == 'Z') {
+            continue;
+        }
         const auto it = runsvPidToService.constFind(st.ppid);
         if (it == runsvPidToService.constEnd()) {
             continue;
@@ -1249,7 +1257,17 @@ RunitActionResult RunitServiceEngine::executeAction(RunitAction action,
 
     const QString svTarget = QDir(m_svDir).filePath(serviceName);
     const QString svcLink = QDir(m_serviceDir).filePath(serviceName);
-    const QString downFile = QDir(svTarget).filePath(QStringLiteral("down"));
+    QString effectiveSvDir = svTarget;
+    if (!QFileInfo::exists(effectiveSvDir)) {
+        const QFileInfo linkFi(svcLink);
+        if (linkFi.isSymLink()) {
+            const QString symTarget = linkFi.symLinkTarget();
+            if (!symTarget.isEmpty() && QFileInfo::exists(symTarget)) {
+                effectiveSvDir = symTarget;
+            }
+        }
+    }
+    const QString downFile = QDir(effectiveSvDir).filePath(QStringLiteral("down"));
 
     QString prog;
     QStringList args;
@@ -1285,8 +1303,8 @@ RunitActionResult RunitServiceEngine::executeAction(RunitAction action,
         args = {QStringLiteral("-f"), svcLink};
         break;
     case RunitAction::SetDownFlag:
-        if (!QFileInfo::exists(svTarget)) {
-            res.summary = QCoreApplication::translate("RunitServiceEngine", "Service directory does not exist: %1").arg(svTarget);
+        if (!QFileInfo::exists(effectiveSvDir)) {
+            res.summary = QCoreApplication::translate("RunitServiceEngine", "Service directory does not exist: %1").arg(effectiveSvDir);
             return res;
         }
         prog = QStringLiteral("touch");
@@ -1373,12 +1391,19 @@ RunitLogResult RunitServiceEngine::readServiceLogs(const RunitServiceInfo &servi
                 {QStringLiteral("-n"), QString::number(limit), dedicatedCurrent},
                 sudoPassword,
                 10000);
-            if (pr.exitCode == 0) {
+            if (!pr.notFound && !pr.timedOut && pr.exitCode == 0) {
                 res.success = true;
                 res.sourcePath = dedicatedCurrent;
                 res.lines = pr.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
                 return res;
             }
+            const QString errTxt = pr.stdErr.trimmed().isEmpty() ? pr.stdOut.trimmed() : pr.stdErr.trimmed();
+            res.permissionDenied = true;
+            res.sourcePath = dedicatedCurrent;
+            res.error = errTxt.isEmpty()
+                ? QCoreApplication::translate("RunitServiceEngine", "Failed to read %1 with sudo (exit %2).").arg(dedicatedCurrent).arg(pr.exitCode)
+                : errTxt;
+            return res;
         }
         if (permDenied) {
             res.permissionDenied = true;
@@ -1419,9 +1444,18 @@ RunitLogResult RunitServiceEngine::readServiceLogs(const RunitServiceInfo &servi
                     {QStringLiteral("-n"), QStringLiteral("1500"), fullPath},
                     sudoPassword,
                     10000);
-                if (pr.exitCode == 0) {
+                if (!pr.notFound && !pr.timedOut && pr.exitCode == 0) {
                     rawLines = pr.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
                     permDenied = false;
+                } else {
+                    // Abort immediately on sudo authentication/command failure instead of retrying across all channels
+                    const QString errTxt = pr.stdErr.trimmed().isEmpty() ? pr.stdOut.trimmed() : pr.stdErr.trimmed();
+                    res.permissionDenied = true;
+                    res.sourcePath = fullPath;
+                    res.error = errTxt.isEmpty()
+                        ? QCoreApplication::translate("RunitServiceEngine", "Failed to read %1 with sudo (exit %2).").arg(fullPath).arg(pr.exitCode)
+                        : errTxt;
+                    return res;
                 }
             }
             if (permDenied) {

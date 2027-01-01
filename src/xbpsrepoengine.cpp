@@ -7,6 +7,7 @@
 #include "resetengine.h"
 #include "uninstallengine.h"
 
+#include <QByteArray>
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
@@ -15,7 +16,9 @@
 #include <QRegularExpression>
 #include <QSet>
 #include <QStandardPaths>
+#include <QStringView>
 #include <QUrl>
+#include <QtGlobal>
 
 #include <algorithm>
 #include <cmath>
@@ -1160,17 +1163,15 @@ int XbpsInstallProgressTracker::computeInstallOverallPercent() const
     const int startPct = m_auditEndPct;
     const int endPct = 99;
     const int span = qMax(1, endPct - startPct);
-    // Each package has 3 milestones: unpacked (0.45), configuring (0.80), installed/updated (1.0).
+    // Each package has 3 milestones keyed by normalized package name:
+    // unpacked (0.45), configuring (0.80), installed/updated (1.0).
     double units = 0.0;
-    QSet<QString> allSeen = m_unpackedPkgs;
-    allSeen.unite(m_configuredPkgs);
-    allSeen.unite(m_finishedPkgs);
-    for (const QString &pkg : allSeen) {
-        if (m_finishedPkgs.contains(pkg)) {
+    for (auto it = m_installStageByPkg.constBegin(); it != m_installStageByPkg.constEnd(); ++it) {
+        if (it.value() >= 3) {
             units += 1.0;
-        } else if (m_configuredPkgs.contains(pkg)) {
+        } else if (it.value() == 2) {
             units += 0.80;
-        } else {
+        } else if (it.value() == 1) {
             units += 0.45;
         }
     }
@@ -1222,6 +1223,8 @@ XbpsProgressInfo XbpsInstallProgressTracker::makeStageUpdate(XbpsProgressStage s
     } else if (stage == XbpsProgressStage::SecurityAudit) {
         info.percent = clampMonotonic(m_verifyEndPct);
     } else if (stage == XbpsProgressStage::Unpacking) {
+        m_inInstallPhase = true;
+        m_summaryInstallAccum = 0;
         info.itemCount = m_expectedInstallCount;
         info.percent = clampMonotonic(m_auditEndPct);
     } else {
@@ -1280,8 +1283,11 @@ bool XbpsInstallProgressTracker::feedLine(const QString &rawLine, XbpsProgressIn
     static const QRegularExpression instCountRe(QStringLiteral(R"(^(\d+)\s+packages?\s+will be (?:installed|updated):)"));
     if (const QRegularExpressionMatch m = instCountRe.match(line); m.hasMatch()) {
         const int n = m.captured(1).toInt();
-        if (n > m_expectedInstallCount) {
-            m_expectedInstallCount = n;
+        if (n > 0) {
+            m_summaryInstallAccum += n;
+            if (m_summaryInstallAccum > m_expectedInstallCount) {
+                m_expectedInstallCount = m_summaryInstallAccum;
+            }
         }
         return false;
     }
@@ -1297,13 +1303,15 @@ bool XbpsInstallProgressTracker::feedLine(const QString &rawLine, XbpsProgressIn
 
     // 3. Major phase headers
     if (line.startsWith(QLatin1String("[*] Downloading packages"))) {
+        m_summaryInstallAccum = 0;
         return emitInfo(makeStageUpdate(XbpsProgressStage::Downloading, QString(), m_verifySecurity ? 1 : 0));
     }
     if (line.startsWith(QLatin1String("[*] Verifying package integrity"))) {
         if (m_totalDownloadBytes > 0 && m_completedDownloadBytes < m_totalDownloadBytes) {
             m_completedDownloadBytes = m_totalDownloadBytes;
         }
-        return emitInfo(makeStageUpdate(XbpsProgressStage::VerifyingIntegrity, QString(), m_verifySecurity ? 1 : 0));
+        const int verifyPhase = m_verifySecurity ? (m_inInstallPhase ? 3 : 1) : 0;
+        return emitInfo(makeStageUpdate(XbpsProgressStage::VerifyingIntegrity, QString(), verifyPhase));
     }
     if (line.startsWith(QLatin1String("[*] Unpacking packages"))) {
         return emitInfo(makeStageUpdate(XbpsProgressStage::Unpacking, QString(), m_verifySecurity ? 3 : 0));
@@ -1443,20 +1451,28 @@ bool XbpsInstallProgressTracker::feedLine(const QString &rawLine, XbpsProgressIn
         return emitInfo(std::move(info));
     }
 
-    // 6. Unpacking / updating / configuring / installed lines
+    // 6. Unpacking / updating / configuring / installed lines (keyed by normalized pkgname to avoid update double-counting)
+    auto normalizeInstallKey = [](const QString &pkgver) -> QString {
+        QString name;
+        XbpsRepoEngine::splitPkgVer(pkgver, &name, nullptr);
+        return name.isEmpty() ? pkgver : name;
+    };
+
     static const QRegularExpression unpackRe(
         QStringLiteral(R"(^(\S+):\s+(?:unpacking|updating to\s+\S+)\s+\.\.\.)"));
     if (const QRegularExpressionMatch m = unpackRe.match(line); m.hasMatch()) {
         const QString pkgver = m.captured(1);
+        const QString pkgKey = normalizeInstallKey(pkgver);
+        m_inInstallPhase = true;
         m_stage = XbpsProgressStage::Unpacking;
-        m_unpackedPkgs.insert(pkgver);
+        m_installStageByPkg[pkgKey] = qMax(m_installStageByPkg.value(pkgKey, 0), 1);
         XbpsProgressInfo info;
         info.stage = XbpsProgressStage::Unpacking;
         info.phaseIndex = m_verifySecurity ? 3 : 0;
         info.phaseCount = m_phaseCount;
         info.currentPackage = pkgver;
-        info.itemCount = qMax(m_expectedInstallCount, m_unpackedPkgs.size());
-        info.itemIndex = m_unpackedPkgs.size();
+        info.itemCount = qMax(m_expectedInstallCount, m_installStageByPkg.size());
+        info.itemIndex = m_installStageByPkg.size();
         info.percent = clampMonotonic(computeInstallOverallPercent());
         return emitInfo(std::move(info));
     }
@@ -1464,15 +1480,23 @@ bool XbpsInstallProgressTracker::feedLine(const QString &rawLine, XbpsProgressIn
     static const QRegularExpression configRe(QStringLiteral(R"(^(\S+):\s+configuring\s+\.\.\.)"));
     if (const QRegularExpressionMatch m = configRe.match(line); m.hasMatch()) {
         const QString pkgver = m.captured(1);
+        const QString pkgKey = normalizeInstallKey(pkgver);
+        m_inInstallPhase = true;
         m_stage = XbpsProgressStage::Configuring;
-        m_configuredPkgs.insert(pkgver);
+        m_installStageByPkg[pkgKey] = qMax(m_installStageByPkg.value(pkgKey, 0), 2);
+        int configuredCount = 0;
+        for (auto it = m_installStageByPkg.constBegin(); it != m_installStageByPkg.constEnd(); ++it) {
+            if (it.value() >= 2) {
+                ++configuredCount;
+            }
+        }
         XbpsProgressInfo info;
         info.stage = XbpsProgressStage::Configuring;
         info.phaseIndex = m_verifySecurity ? 3 : 0;
         info.phaseCount = m_phaseCount;
         info.currentPackage = pkgver;
-        info.itemCount = qMax(m_expectedInstallCount, m_configuredPkgs.size());
-        info.itemIndex = m_configuredPkgs.size();
+        info.itemCount = qMax(m_expectedInstallCount, m_installStageByPkg.size());
+        info.itemIndex = configuredCount;
         info.percent = clampMonotonic(computeInstallOverallPercent());
         return emitInfo(std::move(info));
     }
@@ -1480,15 +1504,23 @@ bool XbpsInstallProgressTracker::feedLine(const QString &rawLine, XbpsProgressIn
     static const QRegularExpression doneRe(QStringLiteral(R"(^(\S+):\s+(?:installed|updated)\s+successfully\.?)"));
     if (const QRegularExpressionMatch m = doneRe.match(line); m.hasMatch()) {
         const QString pkgver = m.captured(1);
+        const QString pkgKey = normalizeInstallKey(pkgver);
+        m_inInstallPhase = true;
         m_stage = XbpsProgressStage::Configuring;
-        m_finishedPkgs.insert(pkgver);
+        m_installStageByPkg[pkgKey] = 3;
+        int finishedCount = 0;
+        for (auto it = m_installStageByPkg.constBegin(); it != m_installStageByPkg.constEnd(); ++it) {
+            if (it.value() >= 3) {
+                ++finishedCount;
+            }
+        }
         XbpsProgressInfo info;
         info.stage = XbpsProgressStage::Configuring;
         info.phaseIndex = m_verifySecurity ? 3 : 0;
         info.phaseCount = m_phaseCount;
         info.currentPackage = pkgver;
-        info.itemCount = qMax(m_expectedInstallCount, m_finishedPkgs.size());
-        info.itemIndex = m_finishedPkgs.size();
+        info.itemCount = qMax(m_expectedInstallCount, m_installStageByPkg.size());
+        info.itemIndex = finishedCount;
         info.percent = clampMonotonic(computeInstallOverallPercent());
         return emitInfo(std::move(info));
     }
@@ -1555,12 +1587,18 @@ bool XbpsRepoEngine::runSudoCommand(const QString &program,
             }
             const QByteArray rawLine = pending.mid(pos, sep - pos);
             pos = sep + 1;
+            const bool isCrOnly = (sep == cr && (pos >= pending.size() || pending.at(pos) != '\n'));
             if (sep == cr && pos < pending.size() && pending.at(pos) == '\n') {
                 ++pos;
             }
             const QString line = XbpsInstallProgressTracker::stripAnsiSequences(QString::fromUtf8(rawLine)).trimmed();
             if (!line.isEmpty()) {
-                allLines.append(line);
+                // Skip ephemeral CR-overwritten download progress ticks from persistent log output
+                // while still streaming every tick to onLine for live progress bar updates.
+                const bool isEphemeralProgress = isCrOnly && line.contains(QLatin1String("ETA:"));
+                if (!isEphemeralProgress) {
+                    allLines.append(line);
+                }
                 if (onLine) {
                     onLine(line);
                 }
@@ -1591,11 +1629,13 @@ bool XbpsRepoEngine::runSudoCommand(const QString &program,
             }
             return false;
         }
-        proc.waitForReadyRead(static_cast<int>(qMin<qint64>(remaining, 150)));
+        const bool ready = proc.waitForReadyRead(static_cast<int>(qMin<qint64>(remaining, 150)));
         const QByteArray chunk = proc.readAllStandardOutput();
         if (!chunk.isEmpty()) {
             pending.append(chunk);
             drainBuffer(false);
+        } else if (!ready && proc.state() != QProcess::NotRunning) {
+            proc.waitForFinished(50);
         }
     }
 
@@ -1609,10 +1649,10 @@ bool XbpsRepoEngine::runSudoCommand(const QString &program,
     if (outputOut) {
         *outputOut = combined;
     }
-    if (proc.exitCode() != 0) {
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
         if (errorOut) {
             *errorOut = combined.isEmpty()
-                ? QStringLiteral("%1 exited with code %2.").arg(program).arg(proc.exitCode())
+                ? QStringLiteral("%1 exited abnormally (code %2).").arg(program).arg(proc.exitCode())
                 : combined;
         }
         return false;
@@ -1809,10 +1849,20 @@ XbpsActionResult XbpsRepoEngine::installPackages(const QStringList &packages,
         // Phase 2: Inspect every downloaded .xbps archive (explicit packages + pulled-in dependencies)
         // for malicious install/remove scripts, destructive commands, OS backdoors, or unsafe payloads.
         const XbpsInstallPlan postDownloadPlan = syncFirst ? buildInstallPlan(validPkgs, false) : prePlan;
+        const bool nothingToInstall = dlOut.contains(QStringLiteral("already installed"), Qt::CaseInsensitive)
+            || dlOut.contains(QStringLiteral("nothing to do"), Qt::CaseInsensitive);
+        if (!nothingToInstall && (!postDownloadPlan.allowed || postDownloadPlan.blockedByError || postDownloadPlan.items.isEmpty())) {
+            res.error = postDownloadPlan.errorText.isEmpty()
+                ? QStringLiteral("Pre-install security audit aborted: could not resolve the XBPS transaction plan after download.")
+                : QStringLiteral("Pre-install security audit aborted: %1").arg(postDownloadPlan.errorText);
+            return res;
+        }
+        QSet<QString> plannedSet(plannedPkgs.begin(), plannedPkgs.end());
         for (const XbpsInstallPreviewItem &it : postDownloadPlan.items) {
             QString pkgName;
             splitPkgVer(it.pkgver, &pkgName, nullptr);
-            if (!pkgName.isEmpty() && !plannedPkgs.contains(pkgName)) {
+            if (!pkgName.isEmpty() && !plannedSet.contains(pkgName)) {
+                plannedSet.insert(pkgName);
                 plannedPkgs.append(pkgName);
             }
         }
@@ -2030,14 +2080,16 @@ XbpsActionResult XbpsRepoEngine::removePackages(const QStringList &packages,
         if (!onProgress) {
             return;
         }
-        static const QRegularExpression removingRe(QStringLiteral(R"(^(\S+):\s+removing\s+\.\.\.)"));
-        static const QRegularExpression removedRe(QStringLiteral(R"(^(\S+):\s+removed\s+successfully\.?)"));
+        static const QRegularExpression removingRe(
+            QStringLiteral(R"(^(?:Removing\s+[`']([^`']+)[`']|(\S+):\s+removing)\s+\.\.\.)"));
+        static const QRegularExpression removedRe(
+            QStringLiteral(R"(^(?:Removed\s+[`']([^`']+)[`']\s+successfully|(\S+):\s+removed\s+successfully)\.?)"));
         QString pkgver;
         if (const QRegularExpressionMatch m = removingRe.match(line); m.hasMatch()) {
-            pkgver = m.captured(1);
+            pkgver = !m.captured(1).isEmpty() ? m.captured(1) : m.captured(2);
             removingSeen.insert(pkgver);
         } else if (const QRegularExpressionMatch m = removedRe.match(line); m.hasMatch()) {
-            pkgver = m.captured(1);
+            pkgver = !m.captured(1).isEmpty() ? m.captured(1) : m.captured(2);
             removingSeen.insert(pkgver);
             removedDone.insert(pkgver);
         } else {
@@ -2094,30 +2146,31 @@ XbpsActionResult XbpsRepoEngine::removePackages(const QStringList &packages,
         QSet<QString> seenPaths;
         QStringList userParentDirsToCheck;
 
+        QSet<QString> candidateBaseNames;
+        candidateBaseNames.reserve(removedTokenSet.size() * 9);
+        for (const QString &tok : std::as_const(removedTokenSet)) {
+            if (tok.size() >= 3) {
+                candidateBaseNames.insert(tok + QStringLiteral("rc"));
+                candidateBaseNames.insert(tok + QStringLiteral("staterc"));
+                candidateBaseNames.insert(tok + QStringLiteral(".conf"));
+                candidateBaseNames.insert(tok + QStringLiteral(".cfg"));
+                candidateBaseNames.insert(tok + QStringLiteral(".ini"));
+                candidateBaseNames.insert(tok + QStringLiteral(".json"));
+                candidateBaseNames.insert(tok + QStringLiteral(".toml"));
+                candidateBaseNames.insert(QStringLiteral(".") + tok);
+                candidateBaseNames.insert(QStringLiteral(".") + tok + QStringLiteral("rc"));
+            }
+        }
+
         for (const OrphanItem &o : liveOrphans) {
             if (o.isBrowserIntegrationStub || o.isFlatpak) {
                 continue;
             }
             const QString hintLow = o.appHint.toLower();
             const QString baseLow = QFileInfo(o.path).fileName().toLower();
-            bool matchesRemoved = removedTokenSet.contains(hintLow) || removedTokenSet.contains(baseLow);
-            if (!matchesRemoved) {
-                for (const QString &tok : removedTokenSet) {
-                    if (tok.size() >= 3
-                        && (baseLow == tok + QStringLiteral("rc")
-                            || baseLow == tok + QStringLiteral("staterc")
-                            || baseLow == tok + QStringLiteral(".conf")
-                            || baseLow == tok + QStringLiteral(".cfg")
-                            || baseLow == tok + QStringLiteral(".ini")
-                            || baseLow == tok + QStringLiteral(".json")
-                            || baseLow == tok + QStringLiteral(".toml")
-                            || baseLow == QStringLiteral(".") + tok
-                            || baseLow == QStringLiteral(".") + tok + QStringLiteral("rc"))) {
-                        matchesRemoved = true;
-                        break;
-                    }
-                }
-            }
+            const bool matchesRemoved = removedTokenSet.contains(hintLow)
+                || removedTokenSet.contains(baseLow)
+                || candidateBaseNames.contains(baseLow);
             if (!matchesRemoved) {
                 continue;
             }
@@ -2207,10 +2260,13 @@ XbpsActionResult XbpsRepoEngine::removePackages(const QStringList &packages,
         if (!verifiedEmptySysDirs.isEmpty()) {
             const QString rmdirBin = QStandardPaths::findExecutable(QStringLiteral("rmdir"));
             const QString rmdirProg = rmdirBin.isEmpty() ? QStringLiteral("/bin/rmdir") : rmdirBin;
+            QStringList rmdirArgs = {QStringLiteral("--")};
+            rmdirArgs.append(verifiedEmptySysDirs);
+            QString rmOut;
+            QString rmErr;
+            runSudoCommand(rmdirProg, rmdirArgs, sudoPassword, &rmOut, &rmErr, 15000);
             for (const QString &dir : verifiedEmptySysDirs) {
-                QString rmOut;
-                QString rmErr;
-                if (runSudoCommand(rmdirProg, {QStringLiteral("--"), dir}, sudoPassword, &rmOut, &rmErr, 10000)) {
+                if (!QFileInfo::exists(dir)) {
                     ++removedEmptyDirs;
                     res.logLines.append(QStringLiteral("    [OK] Removed empty unowned directory: %1").arg(dir));
                 }

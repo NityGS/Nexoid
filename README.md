@@ -50,7 +50,7 @@
 
 ### XBPS Manager
 
-- **Full host-repo browser:** Queries every XBPS repository configured on your system (`xbps-query -L`) with dedicated **Available** and **Installed** sub-tabs, multi-select checkboxes, live asynchronous dependency previews (`xbps-install -n` / `xbps-remove -R -n`), repository filtering, default-browser homepage launching, and optional hiding of `-devel`, `-dbg`, `-32bit`, `-doc`, and `lib*` packages.
+- **Full host-repo browser & live progress:** Queries every XBPS repository configured on your system (`xbps-query -L`) with dedicated **Available** and **Installed** sub-tabs, multi-select checkboxes, live asynchronous dependency previews (`xbps-install -n` / `xbps-remove -R -n`), a smoothly animated live download/install/sync/remove progress card (`XbpsInstallProgressTracker`), repository filtering, default-browser homepage launching, and optional hiding of `-devel`, `-dbg`, `-32bit`, `-doc`, and `lib*` packages.
 - **3-Phase Pre-Install Security Verification** *(enabled by default)*:
   1. Downloads packages only (`xbps-install -Dy`) and verifies RSA signatures and SHA-256 checksums before unpacking anything.
   2. Streams and audits every `.xbps` archive natively in memory via `libzstd` (`./INSTALL`, `./REMOVE`, runit/cron/trigger scripts, tar headers, and POSIX modes).
@@ -77,8 +77,8 @@
 - **Native Void Linux + KDE engine:** Pure C++ maintenance suite that adapts dynamically to any Void Linux + KDE Plasma machine (Intel, AMD, NVIDIA, hybrid Optimus, desktops, laptops, and VMs) with zero external shell scripts required.
 - **Instant System summary card:** Zero-subprocess overview displaying Host, Kernel, Session, CPU, GPU, live Memory, Root filesystem, XBPS package & `runit` service counts, and Uptime.
 - **Six focused modes** *(option flags auto-reset on mode switch to prevent accidental operations)*:
-  - **Check:** Read-only audit covering running-kernel initramfs presence, reboot-recommended newer kernels, CPU microcode (`intel-ucode` / `linux-firmware-amd`), `runit` services & broken `/var/service` symlinks, conflicting network managers (`NetworkManager` vs `dhcpcd`/`wpa_supplicant`/`wicd`/`connmand`), `socklog`/`nanoklogd` & conflicting syslogs, firewall & `chrony`, DKMS/GPU/PipeWire vs PulseAudio/`pipewire-media-session` & portals health, storage/Btrfs/`/boot`/read-only mounts & optional SMART (`smartctl -H`), UTF-8 locale & `XDG_RUNTIME_DIR`, `xbps-pkgdb -a`, unconfigured/held XBPS packages, pending `/etc/*.new-*` merges, `xcheckrestart` stale libraries, Flatpak health, and smart `dmesg` + `socklog` log analysis.
-  - **Clean:** Safe cleanup of XBPS caches/orphans, pending `xbps-reconfigure -a`, old kernels (`vkpurge`), rotated `socklog` archives, unused Flatpak runtimes, user caches, Trash, and optional **Deep clean** (active `socklog` `current` rotation via `sv alarm`, shader caches, shell histories, `fstrim`, plus automatic post-rotation `socklog` verification).
+  - **Check:** Parallel 4-worker read-only audit covering running-kernel initramfs presence, reboot-recommended newer kernels, CPU microcode (`intel-ucode` / `linux-firmware-amd`), `runit` services & broken `/var/service` symlinks, conflicting network managers (`NetworkManager` vs `dhcpcd`/`wpa_supplicant`/`wicd`/`connmand`), `socklog`/`nanoklogd` & conflicting syslogs, firewall & `chrony`, DKMS/universal AMD+Intel+NVIDIA GPU telemetry (with dGPU RTD3 guard), Vulkan/VA-API, PipeWire vs PulseAudio/`pipewire-media-session` & portals health, storage/Btrfs/inodes/`/boot`/read-only mounts, `/etc/fstab` block validation, PSI (`/proc/pressure`), deep SMART/NVMe (`smartctl -j -a`, `nvme smart-log`, sysfs fallback), UTF-8 locale & `XDG_RUNTIME_DIR`, `xbps-pkgdb -a`, unconfigured/held XBPS packages, `xbps-alternatives`, pending `/etc/*.new-*` merges, pending XBPS & Flatpak updates, `xcheckrestart` stale libraries, Flatpak health, and smart `dmesg` + `socklog` log analysis.
+  - **Clean:** Safe cleanup of XBPS caches/orphans, pending `xbps-reconfigure -a`, old kernels (`vkpurge` keeping the newest fallback kernel in standard Clean), rotated `socklog` & `/var/log` archives, stale `/var/tmp` & orphaned `flatpak-cache-*`, unused Flatpak runtimes, closed browser & Electron HTTP/GPU caches, KDE/`fontconfig`/crash caches, Trash, and optional **Deep clean** (active `socklog` `current` rotation via `sv alarm`, expanded Flatpak caches & opt-in `flatpak repair`, shader caches, opt-in Steam/Vulkan & dev caches, safe broken user symlinks, closed-browser SQLite `VACUUM`, shell histories, `lsblk`-guided multi-SSD/NVMe `fstrim`, plus automatic `fc-cache`/`kbuildsycoca6` rebuild and post-rotation `socklog` verification).
   - **Full maintenance:** Runs the complete audit followed by safe/deep cleanup, and **automatically re-scans and replaces** any section changed by cleanup (`socklog` rotation, `vkpurge`, XBPS reconfigure/orphans, Flatpak runtimes, or storage) so resolved issues leave a clean final report and exported log.
   - **System logs & GPU / Drivers:** Dedicated deduplicated log analysis (`dmesg` + `socklog`) and DKMS/DRM/NVIDIA/audio/portal diagnostics.
   - **Quick update:** Streams live XBPS (`-Suy`) and Flatpak (system + user) upgrades, runs Nexoid's built-in KDE Plasma 6 refresh, checks stale libraries via `xcheckrestart`, and opens a **dynamic multi-kernel selector** (discovered from `/lib/modules`, `/boot/vmlinuz-*`, and `xbps-query -l`) to regenerate initramfs (`xbps-reconfigure -f` or `dracut`) and update GRUB.
@@ -113,7 +113,7 @@
 - **Wayland 3-Tier Icons:** Crisp premultiplied ARGB32 `xdg-toplevel-icon-v1` taskbar/titlebar icons, dedicated launcher icons, and in-app brand emblem.
 - **Fixed-Chrome Dialogs & `ConfirmDialog`:** Every modal dialog hides maximize/minimize buttons and locks geometry on KWin Wayland; confirmation dialogs (`520–1160 px`) show full unwrapped absolute paths, single-line aligned notices, and pinned footer actions.
 - **Lightweight & Responsive:** Opens immediately with fully asynchronous non-blocking background app/orphan/process analysis, concurrent `xbps-query` probes, native POSIX `fstatat` storage measurement, lazy-loaded secondary panels, off-thread audio cue decoding, stripped zero-unused-`DT_NEEDED` builds, and **15 CTest suites** verified on both Void Linux `glibc` and `musl`.
-- **Single-Instance, Localization & Danger Zone:** Duplicate launches raise the active Nexoid window/modal; live-switchable **English (US)** and **Spanish (Spain)** UI (`1,612` entries, `0` unfinished); privileged operations request `sudo` in-app without storing passwords; destructive toggles live inside a confirm-guarded **Settings → Danger Zone**.
+- **Single-Instance, Localization, Settings Defaults & Danger Zone:** Duplicate launches raise the active Nexoid window/modal; live-switchable **English (US)** and **Spanish (Spain)** UI (`1,802` entries, `0` unfinished); one-click **Reset Defaults…** in **Settings → General** to restore only preferences without touching your language or data; privileged operations request `sudo` in-app without storing passwords; destructive toggles and 2-step **Factory Reset Nexoid** (with optional Nexoid XBPS uninstall) live inside a confirm-guarded **Settings → Danger Zone**.
 
 ---
 
@@ -124,14 +124,14 @@
 Prebuilt `x86_64` (`glibc`) AppImages are published on the [Releases](https://github.com/NityGS/Nexoid/releases) page:
 
 ```sh
-chmod +x Nexoid-v1.0.0-x86_64.AppImage
-./Nexoid-v1.0.0-x86_64.AppImage
+chmod +x Nexoid-v1.1.0-x86_64.AppImage
+./Nexoid-v1.1.0-x86_64.AppImage
 ```
 
 Verify checksum:
 
 ```sh
-sha256sum -c Nexoid-v1.0.0-x86_64.AppImage.sha256
+sha256sum -c Nexoid-v1.1.0-x86_64.AppImage.sha256
 ```
 
 > **Void Linux `musl` users:** The prebuilt AppImage targets `glibc` and will not run directly on `musl`. Nexoid is fully `musl`-compatible — build it from source below.

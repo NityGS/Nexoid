@@ -3,6 +3,7 @@
 #include "uisound.h"
 
 #include <QApplication>
+#include <QByteArray>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -12,6 +13,8 @@
 #include <QPalette>
 #include <QPixmap>
 #include <QStandardPaths>
+#include <QString>
+#include <QStringList>
 #include <QStyleFactory>
 #include <QStyleHints>
 #include <QTextStream>

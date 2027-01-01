@@ -1553,7 +1553,8 @@ QWidget *MainWindow::buildXbpsInstallerPage()
     xbpsOuterLayout->addWidget(xbpsHeaderBtn);
 
     m_xbpsDetailsBody = new QWidget(m_xbpsDetailsCard);
-    m_xbpsDetailsBody->setStyleSheet(QStringLiteral("background: transparent;"));
+    m_xbpsDetailsBody->setObjectName(QStringLiteral("xbpsDetailsBody"));
+    m_xbpsDetailsBody->setStyleSheet(QStringLiteral("QWidget#xbpsDetailsBody { background: transparent; }"));
     auto *detailsLayout = new QVBoxLayout(m_xbpsDetailsBody);
     detailsLayout->setContentsMargins(2, 0, 2, 4);
     detailsLayout->setSpacing(6);
@@ -2615,6 +2616,94 @@ void MainWindow::savePreferences()
     config->sync();
 }
 
+bool MainWindow::hasNonDefaultPreferences() const
+{
+    const bool backupChecked = m_optCreateBackup && m_optCreateBackup->isChecked();
+    return m_autoRefreshEnabled
+        || m_autoRefreshIntervalSec != 60
+        || m_showTerminalApps
+        || !m_hideDevLibPackages
+        || !m_hideRunitTemplates
+        || !m_xbpsSecurityAuditEnabled
+        || !m_autoCheckUpdates
+        || m_muteUiSounds
+        || !m_deleteAppImageSourceByDefault
+        || !m_autoTranslateAppImages
+        || m_alwaysPermanentDelete
+        || m_skipConfirmDialogs
+        || m_includeDangerousSystem
+        || m_allowProtectedRunitServices
+        || backupChecked;
+}
+
+void MainWindow::resetPreferencesToDefaults()
+{
+    const bool needRescan = m_includeDangerousSystem;
+    const bool needRebuildApps = m_showTerminalApps;
+    const bool devLibChanged = !m_hideDevLibPackages;
+
+    m_autoRefreshEnabled = false;
+    m_autoRefreshIntervalSec = 60;
+    m_showTerminalApps = false;
+    m_hideDevLibPackages = true;
+    m_hideRunitTemplates = true;
+    m_xbpsSecurityAuditEnabled = true;
+    m_autoCheckUpdates = true;
+    m_muteUiSounds = false;
+    UiSound::setMuted(false);
+    m_deleteAppImageSourceByDefault = true;
+    m_autoTranslateAppImages = true;
+    m_alwaysPermanentDelete = false;
+    m_skipConfirmDialogs = false;
+    m_includeDangerousSystem = false;
+    m_allowProtectedRunitServices = false;
+
+    if (m_optCreateBackup) {
+        const QSignalBlocker b(m_optCreateBackup);
+        m_optCreateBackup->setChecked(false);
+    }
+
+    onPermanentDeleteToggled(false);
+    syncPermanentDeleteLock();
+    syncOriginFilterOptions();
+    updateAutoRefreshTimer();
+
+    if (devLibChanged) {
+        if (m_xbpsProxy) {
+            m_xbpsProxy->setHideDevLib(true);
+        }
+        if (m_xbpsInstalledProxy) {
+            m_xbpsInstalledProxy->setHideDevLib(true);
+        }
+        updateXbpsSummary();
+    }
+    if (m_xbpsModel) {
+        m_xbpsModel->setAllowProtectedRemoval(false);
+    }
+    if (m_servicesPanel) {
+        m_servicesPanel->setHideTemplates(true);
+        m_servicesPanel->setAllowProtectedServices(false);
+        m_servicesPanel->setSkipConfirmDialogs(false);
+    }
+
+    savePreferences();
+
+    if (needRescan) {
+        const QString keepId = currentApp() ? currentApp()->desktopId : QString();
+        rescanAll(keepId, false);
+    } else if (needRebuildApps) {
+        const QString keepId = currentApp() ? currentApp()->desktopId : QString();
+        rebuildAppList(keepId);
+    }
+
+    appendStructuredLog(LogLevel::Success,
+                        QStringLiteral("SYSTEM"),
+                        tr("Settings restored to default values."));
+    showMessage(KMessageWidget::Positive,
+                tr("Settings restored to default values."),
+                true);
+}
+
 void MainWindow::saveSettings()
 {
     KSharedConfigPtr config = KSharedConfig::openConfig(QStringLiteral("nexoidrc"));
@@ -3180,10 +3269,12 @@ void MainWindow::stopRescanWorker()
         m_rescanCancel->store(true, std::memory_order_relaxed);
     }
     if (m_rescanThread) {
-        m_rescanThread->quit();
-        m_rescanThread->wait(3000);
-        m_rescanThread->deleteLater();
+        QPointer<QThread> thread = m_rescanThread;
         m_rescanThread = nullptr;
+        thread->requestInterruption();
+        if (thread->isRunning()) {
+            thread->wait(3000);
+        }
     }
 }
 
@@ -3271,7 +3362,7 @@ void MainWindow::rescanAll(const QString &preserveDesktopId, bool fromLiveWatche
     };
 
     QPointer<MainWindow> guard(this);
-    m_rescanThread = QThread::create([guard,
+    QThread *rescanThread = QThread::create([guard,
                                       rescanGen,
                                       cancelFlag,
                                       includeDangerous,
@@ -3424,7 +3515,9 @@ void MainWindow::rescanAll(const QString &preserveDesktopId, bool fromLiveWatche
             },
             Qt::QueuedConnection);
     });
-    m_rescanThread->start();
+    m_rescanThread = rescanThread;
+    connect(rescanThread, &QThread::finished, rescanThread, &QObject::deleteLater);
+    rescanThread->start();
 }
 
 void MainWindow::stopSizeWorker()
@@ -3433,10 +3526,12 @@ void MainWindow::stopSizeWorker()
         m_sizeCancel->store(true, std::memory_order_relaxed);
     }
     if (m_sizeThread) {
-        m_sizeThread->quit();
-        m_sizeThread->wait(3000);
-        m_sizeThread->deleteLater();
+        QPointer<QThread> thread = m_sizeThread;
         m_sizeThread = nullptr;
+        thread->requestInterruption();
+        if (thread->isRunning()) {
+            thread->wait(3000);
+        }
     }
 }
 
@@ -3495,9 +3590,10 @@ void MainWindow::startSizeWorker()
         return;
     }
 
-    m_sizeThread = QThread::create([this, jobs, orphanPaths, appImageRoots, gen, cancelFlag]() {
+    QPointer<MainWindow> guard(this);
+    QThread *sizeThread = QThread::create([guard, jobs, orphanPaths, appImageRoots, gen, cancelFlag]() {
         for (const Job &job : jobs) {
-            if (cancelFlag->load(std::memory_order_relaxed)) {
+            if (cancelFlag->load(std::memory_order_relaxed) || !guard) {
                 return;
             }
             QVector<qint64> sizes;
@@ -3530,18 +3626,18 @@ void MainWindow::startSizeWorker()
                 }
             }
 
-            if (cancelFlag->load(std::memory_order_relaxed)) {
+            if (cancelFlag->load(std::memory_order_relaxed) || !guard) {
                 return;
             }
 
             const int idx = job.appIndex;
             QMetaObject::invokeMethod(
-                this,
-                [this, gen, idx, sizes, counts, total]() {
-                    if (gen != m_scanGeneration || idx < 0 || idx >= m_apps.size()) {
+                guard,
+                [guard, gen, idx, sizes, counts, total]() {
+                    if (!guard || gen != guard->m_scanGeneration || idx < 0 || idx >= guard->m_apps.size()) {
                         return;
                     }
-                    DesktopAppInfo &app = m_apps[idx];
+                    DesktopAppInfo &app = guard->m_apps[idx];
                     for (int j = 0; j < app.paths.size() && j < sizes.size(); ++j) {
                         app.paths[j].sizeBytes = sizes.at(j);
                         app.paths[j].itemCount = counts.at(j);
@@ -3550,42 +3646,42 @@ void MainWindow::startSizeWorker()
                     app.sizesComputed = true;
 
                     // If this app is currently selected, update overview summary & tree sizes without losing checkboxes.
-                    if (idx == m_currentAppIndex) {
+                    if (idx == guard->m_currentAppIndex) {
                         const QString statsText = app.paths.isEmpty()
-                            ? tr("Clean · 0 locations")
-                            : tr("%1 %2 · %3 total")
+                            ? MainWindow::tr("Clean · 0 locations")
+                            : MainWindow::tr("%1 %2 · %3 total")
                                   .arg(app.paths.size())
-                                  .arg(app.paths.size() == 1 ? tr("location") : tr("locations"))
-                                  .arg(formatSize(app.totalSizeBytes));
+                                  .arg(app.paths.size() == 1 ? MainWindow::tr("location") : MainWindow::tr("locations"))
+                                  .arg(MainWindow::formatSize(app.totalSizeBytes));
                         QString sub = statsText;
-                        const QString localizedCmt = localizedDesktopComment(app, m_language);
+                        const QString localizedCmt = localizedDesktopComment(app, guard->m_language);
                         if (!localizedCmt.isEmpty()) {
                             sub += QStringLiteral(" · ") + localizedCmt;
                         }
-                        m_appSubtitleLabel->setText(sub);
+                        guard->m_appSubtitleLabel->setText(sub);
 
-                        m_updatingTree = true;
-                        const int activeSortCol = m_pathsTree->header()->sortIndicatorSection();
-                        const Qt::SortOrder activeSortOrd = m_pathsTree->header()->sortIndicatorOrder();
-                        m_pathsTree->setSortingEnabled(false);
-                        for (int r = 0; r < m_pathsTree->topLevelItemCount(); ++r) {
-                            QTreeWidgetItem *ti = m_pathsTree->topLevelItem(r);
+                        guard->m_updatingTree = true;
+                        const int activeSortCol = guard->m_pathsTree->header()->sortIndicatorSection();
+                        const Qt::SortOrder activeSortOrd = guard->m_pathsTree->header()->sortIndicatorOrder();
+                        guard->m_pathsTree->setSortingEnabled(false);
+                        for (int r = 0; r < guard->m_pathsTree->topLevelItemCount(); ++r) {
+                            QTreeWidgetItem *ti = guard->m_pathsTree->topLevelItem(r);
                             const int pIdx = ti->data(0, kPathIndexRole).toInt();
                             if (pIdx >= 0 && pIdx < app.paths.size()) {
                                 const qint64 b = app.paths.at(pIdx).sizeBytes;
-                                ti->setText(2, formatSize(b));
+                                ti->setText(2, MainWindow::formatSize(b));
                                 ti->setData(2, kSizeBytesRole, b);
                             }
                         }
-                        m_pathsTree->setSortingEnabled(true);
+                        guard->m_pathsTree->setSortingEnabled(true);
                         if (activeSortCol >= 0) {
-                            m_pathsTree->sortItems(activeSortCol, activeSortOrd);
+                            guard->m_pathsTree->sortItems(activeSortCol, activeSortOrd);
                         } else {
-                            m_pathsTree->header()->setSortIndicator(-1, Qt::AscendingOrder);
+                            guard->m_pathsTree->header()->setSortIndicator(-1, Qt::AscendingOrder);
                         }
-                        m_updatingTree = false;
-                        updateSelectionSummary();
-                        updatePathActionButtons();
+                        guard->m_updatingTree = false;
+                        guard->updateSelectionSummary();
+                        guard->updatePathActionButtons();
                     }
                 },
                 Qt::QueuedConnection);
@@ -3610,45 +3706,45 @@ void MainWindow::startSizeWorker()
             }
             orphanResults.append({oi, bytes, count});
         }
-        if (!orphanResults.isEmpty()) {
+        if (!orphanResults.isEmpty() && guard) {
             QMetaObject::invokeMethod(
-                this,
-                [this, gen, orphanResults = std::move(orphanResults)]() {
-                    if (gen != m_scanGeneration) {
+                guard,
+                [guard, gen, orphanResults = std::move(orphanResults)]() {
+                    if (!guard || gen != guard->m_scanGeneration) {
                         return;
                     }
                     QHash<int, QTreeWidgetItem *> orphanRowMap;
-                    orphanRowMap.reserve(m_orphansTree->topLevelItemCount());
-                    for (int r = 0; r < m_orphansTree->topLevelItemCount(); ++r) {
-                        QTreeWidgetItem *ti = m_orphansTree->topLevelItem(r);
+                    orphanRowMap.reserve(guard->m_orphansTree->topLevelItemCount());
+                    for (int r = 0; r < guard->m_orphansTree->topLevelItemCount(); ++r) {
+                        QTreeWidgetItem *ti = guard->m_orphansTree->topLevelItem(r);
                         orphanRowMap.insert(ti->data(0, kPathIndexRole).toInt(), ti);
                     }
 
-                    m_updatingOrphans = true;
-                    const int activeSortCol = m_orphansTree->header()->sortIndicatorSection();
-                    const Qt::SortOrder activeSortOrd = m_orphansTree->header()->sortIndicatorOrder();
-                    m_orphansTree->setSortingEnabled(false);
+                    guard->m_updatingOrphans = true;
+                    const int activeSortCol = guard->m_orphansTree->header()->sortIndicatorSection();
+                    const Qt::SortOrder activeSortOrd = guard->m_orphansTree->header()->sortIndicatorOrder();
+                    guard->m_orphansTree->setSortingEnabled(false);
                     for (const OrphanSizeResult &res : orphanResults) {
-                        if (res.index < 0 || res.index >= m_orphans.size()) {
+                        if (res.index < 0 || res.index >= guard->m_orphans.size()) {
                             continue;
                         }
-                        m_orphans[res.index].sizeBytes = res.bytes;
-                        m_orphans[res.index].itemCount = res.count;
-                        m_orphans[res.index].sizeComputed = true;
+                        guard->m_orphans[res.index].sizeBytes = res.bytes;
+                        guard->m_orphans[res.index].itemCount = res.count;
+                        guard->m_orphans[res.index].sizeComputed = true;
                         if (QTreeWidgetItem *ti = orphanRowMap.value(res.index, nullptr)) {
-                            ti->setText(2, formatSize(res.bytes));
+                            ti->setText(2, MainWindow::formatSize(res.bytes));
                             ti->setData(2, kSizeBytesRole, res.bytes);
                         }
                     }
-                    m_orphansTree->setSortingEnabled(true);
+                    guard->m_orphansTree->setSortingEnabled(true);
                     if (activeSortCol >= 0) {
-                        m_orphansTree->sortItems(activeSortCol, activeSortOrd);
+                        guard->m_orphansTree->sortItems(activeSortCol, activeSortOrd);
                     } else {
-                        m_orphansTree->header()->setSortIndicator(-1, Qt::AscendingOrder);
+                        guard->m_orphansTree->header()->setSortIndicator(-1, Qt::AscendingOrder);
                     }
-                    m_updatingOrphans = false;
-                    updateOrphanSelectionSummary();
-                    updateOrphanActionButtons();
+                    guard->m_updatingOrphans = false;
+                    guard->updateOrphanSelectionSummary();
+                    guard->updateOrphanActionButtons();
                 },
                 Qt::QueuedConnection);
         }
@@ -3678,26 +3774,28 @@ void MainWindow::startSizeWorker()
             }
             appImageSizes.append({aiIdx, dataTotal});
         }
-        if (!appImageSizes.isEmpty()) {
+        if (!appImageSizes.isEmpty() && guard) {
             QMetaObject::invokeMethod(
-                this,
-                [this, gen, appImageSizes = std::move(appImageSizes)]() {
-                    if (gen != m_scanGeneration) {
+                guard,
+                [guard, gen, appImageSizes = std::move(appImageSizes)]() {
+                    if (!guard || gen != guard->m_scanGeneration) {
                         return;
                     }
                     for (const auto &[aiIdx, dataTotal] : appImageSizes) {
-                        if (aiIdx >= 0 && aiIdx < m_installedAppImages.size()) {
-                            m_installedAppImages[aiIdx].dataSizeBytes = dataTotal;
-                            m_installedAppImages[aiIdx].dataSizeComputed = true;
+                        if (aiIdx >= 0 && aiIdx < guard->m_installedAppImages.size()) {
+                            guard->m_installedAppImages[aiIdx].dataSizeBytes = dataTotal;
+                            guard->m_installedAppImages[aiIdx].dataSizeComputed = true;
                         }
                     }
-                    updateAppImageSummary();
-                    updateAppImageActionButtons();
+                    guard->updateAppImageSummary();
+                    guard->updateAppImageActionButtons();
                 },
                 Qt::QueuedConnection);
         }
     });
-    m_sizeThread->start();
+    m_sizeThread = sizeThread;
+    connect(sizeThread, &QThread::finished, sizeThread, &QObject::deleteLater);
+    sizeThread->start();
 }
 
 QIcon MainWindow::resolveAppIcon(const DesktopAppInfo &app) const

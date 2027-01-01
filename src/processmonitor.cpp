@@ -1,5 +1,7 @@
 #include "processmonitor.h"
 
+#include <QByteArray>
+#include <QByteArrayView>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -54,7 +56,10 @@ void ProcessMonitor::refresh(bool scanAppImageEnv, bool queryFlatpak)
         if (!flatpakBin.isEmpty()) {
             QProcess proc;
             proc.start(flatpakBin, {QStringLiteral("ps"), QStringLiteral("--columns=application,pid")});
-            if (proc.waitForFinished(1500) && proc.exitCode() == 0) {
+            if (!proc.waitForFinished(1500)) {
+                proc.kill();
+                proc.waitForFinished(500);
+            } else if (proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0) {
                 const QString output = QString::fromUtf8(proc.readAllStandardOutput());
                 const QStringList lines = output.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
                 for (const QString &line : lines) {
@@ -98,13 +103,12 @@ void ProcessMonitor::refresh(bool scanAppImageEnv, bool queryFlatpak)
 
         const QFileInfo exeLink(pidPath + QStringLiteral("/exe"));
         if (exeLink.isSymLink()) {
-            const QString target = exeLink.symLinkTarget();
-            entry.exePathClean = QDir::cleanPath(target);
-            QString base = QFileInfo(target).fileName();
-            if (base.endsWith(QStringLiteral(" (deleted)"))) {
-                base.chop(10);
+            QString target = exeLink.symLinkTarget();
+            if (target.endsWith(QStringLiteral(" (deleted)"))) {
+                target.chop(10);
             }
-            entry.exeBaseLower = base.toLower();
+            entry.exePathClean = QDir::cleanPath(target);
+            entry.exeBaseLower = QFileInfo(target).fileName().toLower();
         }
 
         if (scanAppImageEnv) {
@@ -181,9 +185,14 @@ ProcessMonitor::RunningStatus ProcessMonitor::statusForApp(const DesktopAppInfo 
         for (const ProcEntry &proc : m_userProcs) {
             const bool matchEnv = !proc.appImageEnv.isEmpty() && proc.appImageEnv == targetAppImg;
             const bool matchExe = !proc.exePathClean.isEmpty() && proc.exePathClean == targetAppImg;
-            const bool matchCmd = !proc.cmdline.isEmpty()
-                && (proc.cmdline.contains(targetAppImg)
-                    || (!targetLauncher.isEmpty() && proc.cmdline.contains(targetLauncher)));
+            bool matchCmd = false;
+            if (!proc.cmdline.isEmpty()) {
+                const QStringList argv = proc.cmdline.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+                const QString arg0 = argv.isEmpty() ? QString() : QDir::cleanPath(argv.at(0));
+                const QString arg1 = argv.size() > 1 ? QDir::cleanPath(argv.at(1)) : QString();
+                matchCmd = (arg0 == targetAppImg)
+                    || (!targetLauncher.isEmpty() && (arg0 == targetLauncher || arg1 == targetLauncher));
+            }
             if (matchEnv || matchExe || matchCmd) {
                 status.pids.append(proc.pid);
             }
@@ -229,7 +238,15 @@ bool ProcessMonitor::closeApplication(const DesktopAppInfo &app,
         }
         QProcess proc;
         proc.start(flatpakBin, {QStringLiteral("kill"), app.flatpakId});
-        if (!proc.waitForFinished(5000) || proc.exitCode() != 0) {
+        if (!proc.waitForFinished(5000)) {
+            proc.kill();
+            proc.waitForFinished(500);
+            if (errorMessage) {
+                *errorMessage = QStringLiteral("Timed out stopping Flatpak %1.").arg(app.flatpakId);
+            }
+            return false;
+        }
+        if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
             if (errorMessage) {
                 const QString err = QString::fromUtf8(proc.readAllStandardError()).trimmed();
                 *errorMessage = err.isEmpty()
@@ -261,6 +278,14 @@ bool ProcessMonitor::closeApplication(const DesktopAppInfo &app,
         struct stat st {};
         if (::stat(QFile::encodeName(pidPath).constData(), &st) != 0 || st.st_uid != myUid) {
             continue;
+        }
+        // Re-verify live /proc/<pid>/comm right before kill to protect against PID reuse of session binaries
+        QFile commFile(pidPath + QStringLiteral("/comm"));
+        if (commFile.open(QIODevice::ReadOnly)) {
+            const QString liveComm = QString::fromUtf8(commFile.readAll()).trimmed().toLower();
+            if (isCriticalSessionBinary(liveComm)) {
+                continue;
+            }
         }
         if (::kill(static_cast<pid_t>(pid), SIGTERM) == 0) {
             ++sent;

@@ -2,7 +2,9 @@
 #include "xbpsrepoengine.h"
 #include "xbpssecurityverifier.h"
 
+#include <QByteArray>
 #include <QFile>
+#include <QProcessEnvironment>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -541,6 +543,72 @@ private slots:
 
         const XbpsProgressInfo finished = tracker.makeStageUpdate(XbpsProgressStage::Finished, QString(), 3);
         QCOMPARE(finished.percent, 100);
+    }
+
+    void testProgressTrackerUpdateNoDoubleCountAndPhase3Verify()
+    {
+        XbpsInstallPlan plan;
+        plan.allowed = true;
+        XbpsInstallPreviewItem i1;
+        i1.pkgver = QStringLiteral("foo-2.0_1");
+        i1.action = QStringLiteral("update");
+        i1.arch = QStringLiteral("x86_64");
+        i1.downloadBytes = 1000;
+        i1.installedBytes = 1000;
+        XbpsInstallPreviewItem i2;
+        i2.pkgver = QStringLiteral("bar-1.0_1");
+        i2.action = QStringLiteral("install");
+        i2.arch = QStringLiteral("x86_64");
+        i2.downloadBytes = 1000;
+        i2.installedBytes = 1000;
+        plan.items.append(i1);
+        plan.items.append(i2);
+        plan.totalDownloadBytes = 2000;
+
+        XbpsInstallProgressTracker tracker(plan, false, true, 1);
+        XbpsProgressInfo info;
+
+        // Combined installed + updated summary accumulates to 2
+        QVERIFY(!tracker.feedLine(QStringLiteral("1 package will be installed:"), &info));
+        QVERIFY(!tracker.feedLine(QStringLiteral("1 package will be updated:"), &info));
+
+        // Transition to Phase 3 and verify Phase 3 Verifying integrity does not regress to Phase 1
+        tracker.makeStageUpdate(XbpsProgressStage::Unpacking, QString(), 3);
+        QVERIFY(tracker.feedLine(QStringLiteral("[*] Verifying package integrity"), &info));
+        QCOMPARE(info.stage, XbpsProgressStage::VerifyingIntegrity);
+        QCOMPARE(info.phaseIndex, 3);
+
+        // Updating old->new pkgver should count as 1 package, not 2
+        QVERIFY(tracker.feedLine(QStringLiteral("foo-1.0_1: updating to 2.0_1 ..."), &info));
+        QCOMPARE(info.itemCount, 2);
+        QVERIFY(tracker.feedLine(QStringLiteral("foo-2.0_1: configuring ..."), &info));
+        QCOMPARE(info.itemCount, 2);
+        QVERIFY(tracker.feedLine(QStringLiteral("foo-2.0_1: updated successfully."), &info));
+        QCOMPARE(info.itemCount, 2);
+        QVERIFY(info.percent < 99);
+    }
+
+    void testSecurityVerifierRejectsEmptyTruncatedAndSymlinkAuth()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        // 0-byte archive must fail integrity check
+        const QString emptyArchive = dir.filePath(QStringLiteral("empty-1.0_1.x86_64.xbps"));
+        {
+            QFile f(emptyArchive);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+        }
+        const XbpsSecurityReport emptyRep = XbpsSecurityVerifier::auditArchiveFile(
+            emptyArchive, QStringLiteral("empty-1.0_1"), QString(), true, false);
+        QVERIFY(!emptyRep.passed);
+        QVERIFY(emptyRep.criticalCount() >= 1);
+
+        // Symlink targeting /etc/sudoers.d/pwn must trigger critical sensitive-auth-file-payload
+        const QVector<XbpsSecurityFinding> symFindings = XbpsSecurityVerifier::auditArchiveEntry(
+            QStringLiteral("evil-1.0_1"), QStringLiteral("evil"), QStringLiteral("./etc/sudoers.d/pwn"), 0777, '2');
+        QVERIFY(!symFindings.isEmpty());
+        QCOMPARE(symFindings.first().ruleId, QStringLiteral("sensitive-auth-file-payload"));
     }
 };
 

@@ -8,6 +8,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
@@ -481,7 +482,7 @@ bool AppImageManager::runSudoCommand(const QString &program,
         return false;
     }
 
-    if (proc.exitCode() != 0) {
+    if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
         if (errorOut) {
             const QString combined = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
             *errorOut = combined.isEmpty()
@@ -644,15 +645,19 @@ bool AppImageManager::isValidAppImageFile(const QString &filePath,
         const quint64 shoff = readLe64(header, 40);
         const quint16 shentsize = readLe16(header, 58);
         const quint16 shnum = readLe16(header, 60);
-        const quint64 elfEnd = shoff + static_cast<quint64>(shentsize) * static_cast<quint64>(shnum);
-        if (elfEnd >= 64 && elfEnd + 4 <= static_cast<quint64>(fi.size())) {
-            if (file.seek(static_cast<qint64>(elfEnd))) {
-                const QByteArray sqMagic = file.read(4);
-                if (sqMagic == QByteArrayLiteral("hsqs") || sqMagic == QByteArrayLiteral("sqsh")) {
-                    if (typeOut) {
-                        *typeOut = 2;
+        const quint64 fileBytes = static_cast<quint64>(fi.size());
+        const quint64 tableBytes = static_cast<quint64>(shentsize) * static_cast<quint64>(shnum);
+        if (shoff <= fileBytes && tableBytes <= fileBytes - shoff) {
+            const quint64 elfEnd = shoff + tableBytes;
+            if (elfEnd >= 64 && elfEnd <= fileBytes - 4) {
+                if (file.seek(static_cast<qint64>(elfEnd))) {
+                    const QByteArray sqMagic = file.read(4);
+                    if (sqMagic == QByteArrayLiteral("hsqs") || sqMagic == QByteArrayLiteral("sqsh")) {
+                        if (typeOut) {
+                            *typeOut = 2;
+                        }
+                        return true;
                     }
-                    return true;
                 }
             }
         }
@@ -1840,6 +1845,13 @@ AppImageOperationResult AppImageManager::install(const AppImageInstallRequest &r
         res.logLines.append(QStringLiteral("  Prepared isolated storage folders: %1/{config,data,cache,state}").arg(appRoot));
     }
 
+    auto cleanupPartialInstall = [&](const QString &desktopFile = QString()) {
+        if (!desktopFile.isEmpty() && QFileInfo::exists(desktopFile)) {
+            QFile::remove(desktopFile);
+        }
+        QDir(appRoot).removeRecursively();
+    };
+
     const QString appImageFileName = slug + QStringLiteral(".AppImage");
     const QString finalAppImagePath = appRoot + QLatin1Char('/') + appImageFileName;
     const QString stagingPath = appRoot + QStringLiteral("/.install-") + appImageFileName + QStringLiteral(".tmp");
@@ -1848,6 +1860,7 @@ AppImageOperationResult AppImageManager::install(const AppImageInstallRequest &r
     QString sha256;
     if (!copyFileWithPerms(srcPath, stagingPath, true, &ioErr, &sha256) || sha256.isEmpty()) {
         QFile::remove(stagingPath);
+        cleanupPartialInstall();
         res.error = ioErr;
         return res;
     }
@@ -1857,6 +1870,7 @@ AppImageOperationResult AppImageManager::install(const AppImageInstallRequest &r
     if (std::rename(oldEnc.constData(), newEnc.constData()) != 0) {
         const QString errStr = QString::fromLocal8Bit(std::strerror(errno));
         QFile::remove(stagingPath);
+        cleanupPartialInstall();
         res.error = QCoreApplication::translate("AppImageManager", "Failed to move AppImage into place: %1").arg(errStr);
         return res;
     }
@@ -1864,6 +1878,7 @@ AppImageOperationResult AppImageManager::install(const AppImageInstallRequest &r
 
     QString savedIconPath;
     if (!saveIconForApp(appRoot, req.customIconPath, req.extractedIconBytes, req.extractedIconExt, &savedIconPath, &ioErr)) {
+        cleanupPartialInstall();
         res.error = ioErr;
         return res;
     }
@@ -1874,6 +1889,7 @@ AppImageOperationResult AppImageManager::install(const AppImageInstallRequest &r
     const QString launcherPath = appRoot + QLatin1Char('/') + launcherScriptFileName();
     const QString launcherContent = generateLauncherScript(appRoot, appImageFileName, req.isolateData);
     if (!writeTextFileAtomic(launcherPath, launcherContent, true, &ioErr)) {
+        cleanupPartialInstall();
         res.error = ioErr;
         return res;
     }
@@ -1918,6 +1934,7 @@ AppImageOperationResult AppImageManager::install(const AppImageInstallRequest &r
 
     const QString desktopContent = generateDesktopEntry(info);
     if (!writeTextFileAtomic(info.desktopFilePath, desktopContent, false, &ioErr)) {
+        cleanupPartialInstall();
         res.error = ioErr;
         return res;
     }
@@ -1925,6 +1942,7 @@ AppImageOperationResult AppImageManager::install(const AppImageInstallRequest &r
     res.logLines.append(QStringLiteral("  Created desktop entry: %1").arg(info.desktopFilePath));
 
     if (!saveMetadata(info, &ioErr)) {
+        cleanupPartialInstall(info.desktopFilePath);
         res.error = ioErr;
         return res;
     }
@@ -2008,22 +2026,23 @@ AppImageOperationResult AppImageManager::update(const AppImageUpdateRequest &req
         }
     }
 
+    auto rollbackBinary = [&]() {
+        if (hadExistingBin && QFileInfo::exists(backupPath)) {
+            std::rename(QFile::encodeName(backupPath).constData(),
+                        QFile::encodeName(info.appImagePath).constData());
+        }
+    };
+
     if (std::rename(QFile::encodeName(stagingPath).constData(),
                     QFile::encodeName(info.appImagePath).constData()) != 0) {
         const QString errStr = QString::fromLocal8Bit(std::strerror(errno));
         QFile::remove(stagingPath);
-        if (hadExistingBin) {
-            std::rename(QFile::encodeName(backupPath).constData(),
-                        QFile::encodeName(info.appImagePath).constData());
-        }
+        rollbackBinary();
         res.error = QCoreApplication::translate(
                         "AppImageManager",
                         "Failed to replace AppImage binary (previous version restored): %1")
                         .arg(errStr);
         return res;
-    }
-    if (QFileInfo::exists(backupPath)) {
-        QFile::remove(backupPath);
     }
     res.logLines.append(QStringLiteral("  Replaced AppImage binary atomically: %1").arg(info.appImagePath));
     res.logLines.append(QStringLiteral("  Preserved existing user storage folders under %1").arg(info.rootDir));
@@ -2082,6 +2101,7 @@ AppImageOperationResult AppImageManager::update(const AppImageUpdateRequest &req
                             req.extractedIconExt,
                             &updatedIconPath,
                             &ioErr)) {
+            rollbackBinary();
             res.error = ioErr;
             return res;
         }
@@ -2096,6 +2116,7 @@ AppImageOperationResult AppImageManager::update(const AppImageUpdateRequest &req
 
     const QString launcherContent = generateLauncherScript(info.rootDir, appImageFileName, info.isolateData);
     if (!writeTextFileAtomic(info.launcherScriptPath, launcherContent, true, &ioErr)) {
+        rollbackBinary();
         res.error = ioErr;
         return res;
     }
@@ -2115,6 +2136,7 @@ AppImageOperationResult AppImageManager::update(const AppImageUpdateRequest &req
     if (req.updateDesktopEntry || !QFileInfo::exists(info.desktopFilePath)) {
         const QString desktopContent = generateDesktopEntry(info);
         if (!writeTextFileAtomic(info.desktopFilePath, desktopContent, false, &ioErr)) {
+            rollbackBinary();
             res.error = ioErr;
             return res;
         }
@@ -2125,8 +2147,12 @@ AppImageOperationResult AppImageManager::update(const AppImageUpdateRequest &req
     }
 
     if (!saveMetadata(info, &ioErr)) {
+        rollbackBinary();
         res.error = ioErr;
         return res;
+    }
+    if (QFileInfo::exists(backupPath)) {
+        QFile::remove(backupPath);
     }
     res.logLines.append(QStringLiteral("  Updated metadata manifest: %1").arg(info.metadataPath));
 

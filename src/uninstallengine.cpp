@@ -5,6 +5,7 @@
 #include "kderefreshengine.h"
 #include "resetengine.h"
 
+#include <QByteArray>
 #include <QCoreApplication>
 #include <QDir>
 #include <QDirIterator>
@@ -15,6 +16,7 @@
 #include <QStandardPaths>
 
 #include <unistd.h>
+#include <utility>
 
 namespace
 {
@@ -771,20 +773,25 @@ UninstallEngine::UninstallResult UninstallEngine::execute(const DesktopAppInfo &
                     }
                 }
                 if (!hasAnyPreservedData) {
+                    bool removedEmpty = false;
                     if (plan.rootPathsToRemove.contains(appRoot)) {
                         QString out;
                         QString err;
-                        runProcessWithOptionalSudo(QStringLiteral("/bin/rm"),
-                                                   {QStringLiteral("-rf"), QStringLiteral("--"), appRoot},
-                                                   true,
-                                                   sudoPassword,
-                                                   &out,
-                                                   &err,
-                                                   30000);
+                        removedEmpty = runProcessWithOptionalSudo(QStringLiteral("/bin/rm"),
+                                                                  {QStringLiteral("-rf"), QStringLiteral("--"), appRoot},
+                                                                  true,
+                                                                  sudoPassword,
+                                                                  &out,
+                                                                  &err,
+                                                                  30000);
                     } else {
-                        QDir(appRoot).removeRecursively();
+                        removedEmpty = QDir(appRoot).removeRecursively();
                     }
-                    result.logLines.append(QStringLiteral("    [OK] Removed empty folder %1").arg(appRoot));
+                    if (removedEmpty) {
+                        result.logLines.append(QStringLiteral("    [OK] Removed empty folder %1").arg(appRoot));
+                    } else {
+                        result.logLines.append(QStringLiteral("    [WARN] Could not remove empty folder %1").arg(appRoot));
+                    }
                 } else {
                     result.logLines.append(
                         QStringLiteral("  Preserved user data folders inside %1 (config/data/cache/state).").arg(appRoot));
@@ -822,11 +829,19 @@ UninstallEngine::UninstallResult UninstallEngine::execute(const DesktopAppInfo &
             return result;
         }
         const QString scope = app.flatpakIsSystem ? QStringLiteral("--system") : QStringLiteral("--user");
+        // Only pass --delete-data to Flatpak when user requested trace removal AND no backup is needed;
+        // otherwise let Step 2's ResetEngine back up ~/.var/app/<id> first before deleting it.
+        const bool passDeleteData = removeUserTraces && !createBackupBeforeTraceRemoval;
+        QStringList fpArgs = {QStringLiteral("uninstall"), scope};
+        if (passDeleteData) {
+            fpArgs << QStringLiteral("--delete-data");
+        }
+        fpArgs << QStringLiteral("-y") << app.flatpakId;
         QString out;
         QString err;
-        result.logLines.append(QStringLiteral("  Running: %1").arg(plan.commandDisplay));
+        result.logLines.append(QStringLiteral("  Running: flatpak %1").arg(fpArgs.join(QLatin1Char(' '))));
         if (!runProcessWithOptionalSudo(flatpakBin,
-                                        {QStringLiteral("uninstall"), scope, QStringLiteral("--delete-data"), QStringLiteral("-y"), app.flatpakId},
+                                        fpArgs,
                                         plan.requiresSudo,
                                         sudoPassword,
                                         &out,
@@ -897,24 +912,30 @@ UninstallEngine::UninstallResult UninstallEngine::execute(const DesktopAppInfo &
             }
         }
         if (!existingTraces.isEmpty()) {
-            ResetEngine engine(m_homeDir);
+            ResetEngine engine(m_homeDir, m_appImageRootDir);
             ResetEngine::Options opts;
             opts.moveToTrash = false; // Full uninstall: leave no traces
             opts.createBackup = createBackupBeforeTraceRemoval;
             opts.allowProtectedSystemFiles = app.isSystemDangerous;
 
             const ResetReport traceReport = engine.execute(app, existingTraces, opts);
-            if (traceReport.backupCreated) {
-                result.logLines.append(QStringLiteral("  Backup saved: %1").arg(traceReport.backupPath));
-            }
-            result.tracesRemoved = traceReport.succeededCount;
-            result.tracesFailed = traceReport.failedCount;
-            result.tracesFreedBytes = traceReport.totalFreedBytes;
-            for (const ResetItemResult &ir : traceReport.items) {
+            if (traceReport.abortedByBackupFailure) {
                 result.logLines.append(
-                    ir.success
-                        ? QStringLiteral("    [OK] Removed trace %1").arg(ir.path)
-                        : QStringLiteral("    [WARN] Could not remove trace %1: %2").arg(ir.path, ir.error));
+                    QStringLiteral("  [WARN] Trace cleanup skipped because backup failed: %1").arg(traceReport.backupError));
+                result.tracesFailed += existingTraces.size();
+            } else {
+                if (traceReport.backupCreated) {
+                    result.logLines.append(QStringLiteral("  Backup saved: %1").arg(traceReport.backupPath));
+                }
+                result.tracesRemoved = traceReport.succeededCount;
+                result.tracesFailed = traceReport.failedCount;
+                result.tracesFreedBytes = traceReport.totalFreedBytes;
+                for (const ResetItemResult &ir : traceReport.items) {
+                    result.logLines.append(
+                        ir.success
+                            ? QStringLiteral("    [OK] Removed trace %1").arg(ir.path)
+                            : QStringLiteral("    [WARN] Could not remove trace %1: %2").arg(ir.path, ir.error));
+                }
             }
         }
     }

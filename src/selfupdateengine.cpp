@@ -60,8 +60,16 @@ bool downloadBytesSync(const QString &urlStr,
                        QString *errorOut,
                        int timeoutMs = 20000)
 {
+    const QUrl url(urlStr);
+    if (!url.isValid() || url.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) != 0) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Refusing non-HTTPS update URL: %1").arg(urlStr);
+        }
+        return false;
+    }
+
     QNetworkAccessManager nam;
-    QNetworkRequest req{QUrl(urlStr)};
+    QNetworkRequest req{url};
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setRawHeader("User-Agent", userAgent.toUtf8());
     if (!acceptHeader.isEmpty()) {
@@ -73,7 +81,19 @@ bool downloadBytesSync(const QString &urlStr,
     QTimer timer;
     timer.setSingleShot(true);
     bool timedOut = false;
+    bool oversized = false;
+    constexpr qint64 kMaxMemoryDownloadBytes = 8 * 1024 * 1024;
+    QByteArray payload;
 
+    QObject::connect(reply, &QNetworkReply::readyRead, &loop, [&]() {
+        const QByteArray chunk = reply->readAll();
+        if (payload.size() + chunk.size() > kMaxMemoryDownloadBytes) {
+            oversized = true;
+            reply->abort();
+            return;
+        }
+        payload.append(chunk);
+    });
     QObject::connect(&timer, &QTimer::timeout, &loop, [&]() {
         timedOut = true;
         reply->abort();
@@ -88,8 +108,22 @@ bool downloadBytesSync(const QString &urlStr,
     const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QNetworkReply::NetworkError netErr = reply->error();
     const QString errStr = reply->errorString();
-    const QByteArray payload = reply->readAll();
+    if (!oversized) {
+        const QByteArray tail = reply->readAll();
+        if (payload.size() + tail.size() > kMaxMemoryDownloadBytes) {
+            oversized = true;
+        } else {
+            payload.append(tail);
+        }
+    }
     reply->deleteLater();
+
+    if (oversized) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Remote response exceeded safety size limit.");
+        }
+        return false;
+    }
 
     if (timedOut) {
         if (errorOut) {
@@ -119,6 +153,14 @@ bool downloadFileSync(const QString &urlStr,
                       QString *sha256Out = nullptr,
                       int timeoutMs = 300000)
 {
+    const QUrl url(urlStr);
+    if (!url.isValid() || url.scheme().compare(QStringLiteral("https"), Qt::CaseInsensitive) != 0) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Refusing non-HTTPS download URL: %1").arg(urlStr);
+        }
+        return false;
+    }
+
     QFile outFile(destPath);
     if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         if (errorOut) {
@@ -128,7 +170,7 @@ bool downloadFileSync(const QString &urlStr,
     }
 
     QNetworkAccessManager nam;
-    QNetworkRequest req{QUrl(urlStr)};
+    QNetworkRequest req{url};
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setRawHeader("User-Agent", userAgent.toUtf8());
 
@@ -180,7 +222,9 @@ bool downloadFileSync(const QString &urlStr,
             }
         }
     }
-    outFile.flush();
+    if (!outFile.flush()) {
+        writeFailed = true;
+    }
     outFile.close();
 
     const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -328,8 +372,9 @@ QString SelfUpdateEngine::normalizeVersion(const QString &raw)
 
 int SelfUpdateEngine::compareVersions(const QString &a, const QString &b)
 {
-    const QString na = normalizeVersion(a);
-    const QString nb = normalizeVersion(b);
+    // Strip SemVer build metadata (+...) before comparing
+    const QString na = normalizeVersion(a).section(QLatin1Char('+'), 0, 0);
+    const QString nb = normalizeVersion(b).section(QLatin1Char('+'), 0, 0);
 
     const QString mainA = na.section(QLatin1Char('-'), 0, 0);
     const QString mainB = nb.section(QLatin1Char('-'), 0, 0);
@@ -598,9 +643,10 @@ ReleaseUpdateInfo SelfUpdateEngine::fetchLatestRelease(const QString &currentVer
     ReleaseUpdateInfo info = parseGitHubReleaseJson(body, currentVersion);
     if (info.ok && info.updateAvailable && fetchSpanishChangelog && !info.latestTag.isEmpty()) {
         // Only fetch CHANGELOG_ES.md when an update is actually available and Spanish is needed.
+        const QString encodedTag = QString::fromUtf8(QUrl::toPercentEncoding(info.latestTag));
         const QString rawSpanishUrl =
             QStringLiteral("https://raw.githubusercontent.com/NityGS/Nexoid/%1/CHANGELOG_ES.md")
-                .arg(info.latestTag);
+                .arg(encodedTag);
         QByteArray spanishBody;
         QString spanishErr;
         if (downloadBytesSync(rawSpanishUrl, QString(), ua, &spanishBody, &spanishErr, 8000)) {
@@ -652,7 +698,13 @@ UpdateApplyResult SelfUpdateEngine::applyAppImageUpdate(const UpdateEnvironment 
     }
     res.logLines.append(QStringLiteral("    Expected SHA-256: %1").arg(expectedSha));
 
-    const QString tmpPath = targetDir + QStringLiteral("/.Nexoid-update-%1.tmp").arg(info.latestVersion);
+    static const QRegularExpression unsafeVerRe(QStringLiteral("[^A-Za-z0-9._-]"));
+    QString safeVer = info.latestVersion;
+    safeVer.replace(unsafeVerRe, QStringLiteral("_"));
+    if (safeVer.isEmpty()) {
+        safeVer = QStringLiteral("latest");
+    }
+    const QString tmpPath = targetDir + QStringLiteral("/.Nexoid-update-%1.tmp").arg(safeVer);
     if (progressCb) {
         progressCb(10, QCoreApplication::translate("SelfUpdateEngine", "Downloading %1…").arg(info.appImageName));
     }
@@ -786,15 +838,18 @@ UpdateApplyResult SelfUpdateEngine::applySourceBuildUpdate(const UpdateEnvironme
     }
 
     // 3. Configure (if build/ missing) & compile Release
-    if (!QFileInfo::exists(env.buildDir + QStringLiteral("/build.ninja"))) {
+    if (!QFileInfo::exists(env.buildDir + QStringLiteral("/CMakeCache.txt"))) {
+        const bool hasNinja = !QStandardPaths::findExecutable(QStringLiteral("ninja")).isEmpty();
         if (progressCb) {
-            progressCb(40, QCoreApplication::translate("SelfUpdateEngine", "Configuring CMake (Ninja Release)…"));
+            progressCb(40, QCoreApplication::translate("SelfUpdateEngine", "Configuring CMake (Release)…"));
         }
         res.logLines.append(QStringLiteral("  [3/5] Configuring CMake in %1…").arg(env.buildDir));
-        if (!runCommandCapture(cmakeBin,
-                               {QStringLiteral("-S"), env.sourceRepoDir, QStringLiteral("-B"), env.buildDir,
-                                QStringLiteral("-G"), QStringLiteral("Ninja"), QStringLiteral("-DCMAKE_BUILD_TYPE=Release")},
-                               env.sourceRepoDir, &out, &err, 120000)) {
+        QStringList cfgArgs = {QStringLiteral("-S"), env.sourceRepoDir, QStringLiteral("-B"), env.buildDir};
+        if (hasNinja) {
+            cfgArgs << QStringLiteral("-G") << QStringLiteral("Ninja");
+        }
+        cfgArgs << QStringLiteral("-DCMAKE_BUILD_TYPE=Release");
+        if (!runCommandCapture(cmakeBin, cfgArgs, env.sourceRepoDir, &out, &err, 120000)) {
             res.error = QCoreApplication::translate("SelfUpdateEngine", "CMake configure failed: %1").arg(err);
             return res;
         }
@@ -866,13 +921,44 @@ bool SelfUpdateEngine::relaunchApplication(const QString &executablePath, bool i
     }
 
     QProcessEnvironment cleanEnv = QProcessEnvironment::systemEnvironment();
+    const QString appDir = cleanEnv.value(QStringLiteral("APPDIR"));
     cleanEnv.remove(QStringLiteral("XDG_ACTIVATION_TOKEN"));
     cleanEnv.remove(QStringLiteral("DESKTOP_STARTUP_ID"));
-    if (isAppImage) {
+    if (isAppImage || !appDir.isEmpty()) {
         cleanEnv.remove(QStringLiteral("APPIMAGE"));
         cleanEnv.remove(QStringLiteral("APPDIR"));
         cleanEnv.remove(QStringLiteral("OWD"));
         cleanEnv.remove(QStringLiteral("ARGV0"));
+        if (!appDir.isEmpty()) {
+            const QString appDirNorm = QDir::cleanPath(appDir);
+            const QString appDirPrefix = appDirNorm + QLatin1Char('/');
+            static const QStringList pathVars = {
+                QStringLiteral("LD_LIBRARY_PATH"),
+                QStringLiteral("QT_PLUGIN_PATH"),
+                QStringLiteral("QT_QPA_PLATFORM_PLUGIN_PATH"),
+                QStringLiteral("QML2_IMPORT_PATH"),
+                QStringLiteral("XDG_DATA_DIRS"),
+            };
+            for (const QString &var : pathVars) {
+                if (!cleanEnv.contains(var)) {
+                    continue;
+                }
+                const QStringList parts = cleanEnv.value(var).split(QLatin1Char(':'), Qt::SkipEmptyParts);
+                QStringList kept;
+                kept.reserve(parts.size());
+                for (const QString &seg : parts) {
+                    const QString c = QDir::cleanPath(seg);
+                    if (c != appDirNorm && !c.startsWith(appDirPrefix)) {
+                        kept.append(seg);
+                    }
+                }
+                if (kept.isEmpty()) {
+                    cleanEnv.remove(var);
+                } else {
+                    cleanEnv.insert(var, kept.join(QLatin1Char(':')));
+                }
+            }
+        }
     }
 
     const QString setsidBin = QStandardPaths::findExecutable(QStringLiteral("setsid"));

@@ -113,6 +113,7 @@ QProcessEnvironment KdeRefreshEngine::buildCleanPlasmaEnvironment(const QProcess
         QStringLiteral("ARGV0"),
     };
 
+    const QString appDir = base.value(QStringLiteral("APPDIR"));
     QProcessEnvironment cleaned = base;
     const QStringList keys = base.keys();
     for (const QString &key : keys) {
@@ -121,6 +122,36 @@ QProcessEnvironment KdeRefreshEngine::buildCleanPlasmaEnvironment(const QProcess
             || key.startsWith(QStringLiteral("ANTIGRAVITY_"))
             || key.startsWith(QStringLiteral("CLAUDE_"))) {
             cleaned.remove(key);
+        }
+    }
+    if (!appDir.isEmpty()) {
+        const QString appDirNorm = QDir::cleanPath(appDir);
+        const QString appDirPrefix = appDirNorm + QLatin1Char('/');
+        static const QStringList pathVars = {
+            QStringLiteral("LD_LIBRARY_PATH"),
+            QStringLiteral("QT_PLUGIN_PATH"),
+            QStringLiteral("QT_QPA_PLATFORM_PLUGIN_PATH"),
+            QStringLiteral("QML2_IMPORT_PATH"),
+            QStringLiteral("XDG_DATA_DIRS"),
+        };
+        for (const QString &var : pathVars) {
+            if (!cleaned.contains(var)) {
+                continue;
+            }
+            const QStringList parts = cleaned.value(var).split(QLatin1Char(':'), Qt::SkipEmptyParts);
+            QStringList kept;
+            kept.reserve(parts.size());
+            for (const QString &seg : parts) {
+                const QString c = QDir::cleanPath(seg);
+                if (c != appDirNorm && !c.startsWith(appDirPrefix)) {
+                    kept.append(seg);
+                }
+            }
+            if (kept.isEmpty()) {
+                cleaned.remove(var);
+            } else {
+                cleaned.insert(var, kept.join(QLatin1Char(':')));
+            }
         }
     }
     return cleaned;
@@ -156,24 +187,33 @@ KdeRefreshEngine::RefreshResult KdeRefreshEngine::refreshKdeDesktop(const QStrin
         QFile::remove(hicolorCache);
     }
 
+    const QProcessEnvironment cleanEnv = buildCleanPlasmaEnvironment(QProcessEnvironment::systemEnvironment());
+
     // 2. Refresh user desktop database if present.
     const QString updateDb = QStandardPaths::findExecutable(QStringLiteral("update-desktop-database"));
     const QString userAppsDir = home + QStringLiteral("/.local/share/applications");
     if (!updateDb.isEmpty() && QFileInfo::exists(userAppsDir)) {
         QProcess proc;
+        proc.setProcessEnvironment(cleanEnv);
         proc.start(updateDb, {userAppsDir});
-        proc.waitForFinished(5000);
+        if (!proc.waitForFinished(5000)) {
+            proc.kill();
+            proc.waitForFinished(1000);
+        }
     }
 
-    // 3. Rebuild KSycoca6 non-incrementally with XDG_MENU_PREFIX=plasma-.
+    // 3. Rebuild KSycoca6 non-incrementally with XDG_MENU_PREFIX=plasma- and clean env.
     const QString kbuildBin = QStandardPaths::findExecutable(QStringLiteral("kbuildsycoca6"));
     if (!kbuildBin.isEmpty()) {
         QProcess proc;
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        QProcessEnvironment env = cleanEnv;
         env.insert(QStringLiteral("XDG_MENU_PREFIX"), QStringLiteral("plasma-"));
         proc.setProcessEnvironment(env);
         proc.start(kbuildBin, {QStringLiteral("--noincremental")});
-        proc.waitForFinished(15000);
+        if (!proc.waitForFinished(15000)) {
+            proc.kill();
+            proc.waitForFinished(1000);
+        }
     }
 
     // 4. Gracefully stop kded6 and plasmashell and wait up to 3 s for clean exit.
@@ -181,8 +221,12 @@ KdeRefreshEngine::RefreshResult KdeRefreshEngine::refreshKdeDesktop(const QStrin
     if (!kquitBin.isEmpty()) {
         for (const QString &svc : {QStringLiteral("kded6"), QStringLiteral("plasmashell")}) {
             QProcess proc;
+            proc.setProcessEnvironment(cleanEnv);
             proc.start(kquitBin, {svc});
-            proc.waitForFinished(3000);
+            if (!proc.waitForFinished(3000)) {
+                proc.kill();
+                proc.waitForFinished(1000);
+            }
         }
 
         for (int i = 0; i < 15; ++i) {
@@ -194,7 +238,6 @@ KdeRefreshEngine::RefreshResult KdeRefreshEngine::refreshKdeDesktop(const QStrin
     }
 
     // 5. Relaunch kded6 and plasmashell detached from $HOME with scrubbed environment.
-    const QProcessEnvironment cleanEnv = buildCleanPlasmaEnvironment(QProcessEnvironment::systemEnvironment());
     result.kdedRelaunched = launchDetachedClean(QStringLiteral("kded6"), cleanEnv, home);
     result.plasmaRelaunched = launchDetachedClean(QStringLiteral("plasmashell"), cleanEnv, home);
     result.executed = true;

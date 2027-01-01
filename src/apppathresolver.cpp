@@ -3,6 +3,7 @@
 #include "appimagemanager.h"
 #include "livestorageanalyzer.h"
 
+#include <QByteArray>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>

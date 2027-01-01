@@ -7,12 +7,14 @@
 #include <QHash>
 #include <QLibrary>
 #include <QMetaObject>
+#include <QPointer>
 #include <QProcess>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QThread>
 #include <QtEndian>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
@@ -40,6 +42,8 @@ struct PreloadState {
     bool preloadStarted = false;
     bool preloadAttempted = false;
     bool muted = false;
+    std::atomic<quint64> cacheGeneration{0};
+    QPointer<QThread> prepThread;
     QHash<int, QString> sampleNames;
     QHash<int, QString> playablePaths;
 };
@@ -568,11 +572,16 @@ void preload()
 
     state.preloadStarted = true;
     const QString cacheDir = paddedCacheDir();
+    const quint64 gen = state.cacheGeneration.load(std::memory_order_relaxed);
+    QPointer<QCoreApplication> appGuard(app);
 
     // Decode/pad any uncached cues off the GUI thread, then upload samples asynchronously via pactl.
-    QThread *prepThread = QThread::create([app, cacheDir]() {
+    QThread *prepThread = QThread::create([appGuard, cacheDir, gen]() {
         QHash<int, QString> prepared;
         for (const Cue cue : kPreloadCues) {
+            if (!appGuard || preloadState().cacheGeneration.load(std::memory_order_relaxed) != gen) {
+                return;
+            }
             const QString source = resolveCuePath(cue);
             QString playable = source;
             if (!source.isEmpty() && !cacheDir.isEmpty()) {
@@ -585,10 +594,17 @@ void preload()
                 prepared.insert(static_cast<int>(cue), playable);
             }
         }
+        if (!appGuard) {
+            return;
+        }
         QMetaObject::invokeMethod(
-            app,
-            [prepared = std::move(prepared)]() {
+            appGuard,
+            [prepared = std::move(prepared), gen]() {
                 PreloadState &st = preloadState();
+                if (st.cacheGeneration.load(std::memory_order_relaxed) != gen) {
+                    st.preloadStarted = false;
+                    return;
+                }
                 for (auto it = prepared.constBegin(); it != prepared.constEnd(); ++it) {
                     st.playablePaths.insert(it.key(), it.value());
                 }
@@ -600,7 +616,15 @@ void preload()
             },
             Qt::QueuedConnection);
     });
+    state.prepThread = prepThread;
     QObject::connect(prepThread, &QThread::finished, prepThread, &QObject::deleteLater);
+    QObject::connect(app, &QCoreApplication::aboutToQuit, app, []() {
+        PreloadState &st = preloadState();
+        st.cacheGeneration.fetch_add(1, std::memory_order_relaxed);
+        if (st.prepThread && st.prepThread->isRunning()) {
+            st.prepThread->wait(1500);
+        }
+    });
     prepThread->start();
 }
 
@@ -616,7 +640,12 @@ bool isMuted()
 
 void clearCachedPaths()
 {
-    preloadState().playablePaths.clear();
+    PreloadState &st = preloadState();
+    st.cacheGeneration.fetch_add(1, std::memory_order_relaxed);
+    st.playablePaths.clear();
+    st.sampleNames.clear();
+    st.preloadStarted = false;
+    st.preloadAttempted = false;
 }
 
 void play(Cue cue)

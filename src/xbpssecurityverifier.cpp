@@ -2,15 +2,19 @@
 
 #include "xbpsrepoengine.h"
 
+#include <QByteArray>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QRegularExpression>
 #include <QSet>
 
 #include <zstd.h>
 
+#include <cstddef>
 #include <cstring>
+#include <limits>
 
 namespace
 {
@@ -424,9 +428,14 @@ private:
                     return false;
                 }
                 if (n == 0) {
+                    if (!m_sawAnyInput || m_lastRc != 0) {
+                        m_error = true;
+                        m_errorMsg = QStringLiteral("Truncated or empty Zstandard archive stream.");
+                    }
                     m_eof = true;
                     return false;
                 }
+                m_sawAnyInput = true;
                 m_inPos = 0;
                 m_inLen = static_cast<size_t>(n);
             }
@@ -436,6 +445,7 @@ private:
 
             const size_t rc = ZSTD_decompressStream(m_dstream, &output, &input);
             m_inPos = input.pos;
+            m_lastRc = rc;
 
             if (ZSTD_isError(rc)) {
                 m_error = true;
@@ -462,6 +472,8 @@ private:
     qint64 m_outLen = 0;
     bool m_eof = false;
     bool m_error = false;
+    bool m_sawAnyInput = false;
+    size_t m_lastRc = 1;
     QString m_errorMsg;
 };
 
@@ -643,8 +655,9 @@ QVector<XbpsSecurityFinding> XbpsSecurityVerifier::auditArchiveEntry(const QStri
 
     const QString normPath = normalizeTarPath(entryPath);
     const bool isRegularFile = (typeFlag == '0' || typeFlag == '\0');
+    const bool isLink = (typeFlag == '1' || typeFlag == '2');
 
-    // 2. Sensitive system authentication/privilege files written by non-core packages
+    // 2. Sensitive system authentication/privilege files written or linked by non-core packages
     const bool isSensitiveAuthPath =
         normPath == QLatin1String("/etc/sudoers")
         || normPath.startsWith(QStringLiteral("/etc/sudoers.d/"))
@@ -653,7 +666,7 @@ QVector<XbpsSecurityFinding> XbpsSecurityVerifier::auditArchiveEntry(const QStri
         || normPath == QLatin1String("/etc/ld.so.preload")
         || normPath == QLatin1String("/root/.ssh/authorized_keys");
 
-    if (isRegularFile && isSensitiveAuthPath && !isAllowedCoreAuthPackage(pkgName)) {
+    if ((isRegularFile || isLink) && isSensitiveAuthPath && !isAllowedCoreAuthPackage(pkgName)) {
         XbpsSecurityFinding f;
         f.severity = XbpsSecuritySeverity::Critical;
         f.pkgver = pkgver;
@@ -778,6 +791,8 @@ XbpsSecurityReport XbpsSecurityVerifier::auditArchiveFile(const QString &archive
     QString pendingPaxPath;
     QString pendingGnuLongName;
     int zeroBlocks = 0;
+    int entriesSeen = 0;
+    constexpr quint64 kMaxAllowedTarEntrySize = (1ull << 40); // 1 TiB sanity cap against uint64 overflow
 
     while (reader.readExact(header, 512)) {
         if (isAllZeroBlock(header)) {
@@ -787,12 +802,25 @@ XbpsSecurityReport XbpsSecurityVerifier::auditArchiveFile(const QString &archive
             continue;
         }
         zeroBlocks = 0;
+        ++entriesSeen;
 
         const QString baseName = extractTarString(header, 100);
         const quint32 mode = static_cast<quint32>(parseTarOctal(header + 100, 8));
         const quint64 fileSize = parseTarOctal(header + 124, 12);
         const char typeFlag = header[156];
         const QString prefix = extractTarString(header + 345, 155);
+
+        if (fileSize > kMaxAllowedTarEntrySize) {
+            XbpsSecurityFinding f;
+            f.severity = XbpsSecuritySeverity::Critical;
+            f.pkgver = pkgver;
+            f.sourceFile = QStringLiteral("archive");
+            f.ruleId = QStringLiteral("archive-corrupted");
+            f.title = QStringLiteral("Package archive contains invalid oversized tar entry");
+            f.detail = baseName;
+            report.findings.append(f);
+            break;
+        }
 
         const qint64 paddedSize = static_cast<qint64>(((fileSize + 511ull) / 512ull) * 512ull);
         const qint64 payloadSize = static_cast<qint64>(fileSize);
@@ -873,14 +901,16 @@ XbpsSecurityReport XbpsSecurityVerifier::auditArchiveFile(const QString &archive
         }
     }
 
-    if (!reader.valid()) {
+    if (!reader.valid() || entriesSeen == 0) {
         XbpsSecurityFinding f;
         f.severity = XbpsSecuritySeverity::Critical;
         f.pkgver = pkgver;
         f.sourceFile = QStringLiteral("archive");
         f.ruleId = QStringLiteral("archive-corrupted");
         f.title = QStringLiteral("Package archive failed decompression integrity check");
-        f.detail = reader.errorString();
+        f.detail = !reader.valid()
+            ? reader.errorString()
+            : QStringLiteral("Archive contained no readable tar entries.");
         report.findings.append(f);
     }
 
@@ -896,9 +926,15 @@ XbpsSecurityReport XbpsSecurityVerifier::verifyInstallTransaction(
 {
     XbpsSecurityReport combined;
 
+    auto normalizeRepoUrl = [](QString u) {
+        while (u.endsWith(QLatin1Char('/'))) {
+            u.chop(1);
+        }
+        return u;
+    };
     QHash<QString, bool> repoSignedByUrl;
     for (const XbpsRepoInfo &r : repos) {
-        repoSignedByUrl.insert(r.url, r.rsaSigned);
+        repoSignedByUrl.insert(normalizeRepoUrl(r.url), r.rsaSigned);
     }
 
     QVector<const XbpsInstallPreviewItem *> targets;
@@ -935,7 +971,7 @@ XbpsSecurityReport XbpsSecurityVerifier::verifyInstallTransaction(
 
         const bool isRemote = item.repoUrl.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive)
             || item.repoUrl.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive);
-        const bool rsaSigned = repoSignedByUrl.value(item.repoUrl, true);
+        const bool rsaSigned = repoSignedByUrl.value(normalizeRepoUrl(item.repoUrl), true);
 
         const XbpsSecurityReport single = auditArchiveFile(
             archivePath, item.pkgver, item.repoUrl, rsaSigned, isRemote);

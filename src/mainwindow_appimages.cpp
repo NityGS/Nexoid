@@ -1,12 +1,7 @@
 #include "mainwindow.h"
 
-#include "desktopappscanner.h"
-#include "kderefreshengine.h"
-#include "maintenancepanel.h"
-#include "runitservicespanel.h"
 #include "uihelpers.h"
 #include "uisound.h"
-#include "xbpscatalogmodel.h"
 
 #include <QAbstractButton>
 #include <QAbstractItemView>
@@ -14,74 +9,34 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
-#include <QCloseEvent>
-#include <QComboBox>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDir>
-#include <QDragEnterEvent>
-#include <QDropEvent>
-#include <QEnterEvent>
-#include <QEventLoop>
-#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontMetrics>
 #include <QFormLayout>
 #include <QFrame>
-#include <QGridLayout>
-#include <QGroupBox>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIcon>
-#include <QKeySequence>
 #include <QLabel>
 #include <QLayout>
-#include <QLibraryInfo>
 #include <QLineEdit>
-#include <QListWidget>
-#include <QLocale>
 #include <QMenu>
-#include <QMimeData>
-#include <QMimeDatabase>
-#include <QPainter>
-#include <QPlainTextEdit>
 #include <QProcess>
-#include <QProgressBar>
 #include <QPushButton>
-#include <QRegularExpression>
 #include <QScreen>
 #include <QScrollArea>
-#include <QScrollBar>
 #include <QSignalBlocker>
-#include <QSpinBox>
-#include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
-#include <QStyledItemDelegate>
-#include <QTabBar>
-#include <QTabWidget>
-#include <QTemporaryFile>
-#include <QTextCharFormat>
-#include <QTextCursor>
 #include <QThread>
-#include <QTime>
-#include <QTimer>
-#include <QToolButton>
-#include <QTranslator>
-#include <QTreeView>
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
-
-#include <KAboutData>
-#include <KColorScheme>
-#include <KConfigGroup>
-#include <KNotification>
-#include <KPasswordDialog>
-#include <KSharedConfig>
 
 #include <algorithm>
 #include <atomic>
@@ -296,7 +251,8 @@ QWidget *MainWindow::buildAppImagesPage()
     detailsOuter->addWidget(headerBtn);
 
     m_appImageDetailsBody = new QWidget(m_appImageDetailsCard);
-    m_appImageDetailsBody->setStyleSheet(QStringLiteral("background: transparent;"));
+    m_appImageDetailsBody->setObjectName(QStringLiteral("appImageDetailsBody"));
+    m_appImageDetailsBody->setStyleSheet(QStringLiteral("QWidget#appImageDetailsBody { background: transparent; }"));
     auto *detailsLayout = new QVBoxLayout(m_appImageDetailsBody);
     detailsLayout->setContentsMargins(2, 0, 2, 4);
     detailsLayout->setSpacing(6);
@@ -612,7 +568,8 @@ void MainWindow::populateAppImagesTab(const QString &preserveSlug)
 
 void MainWindow::backfillMissingAppImageTranslations()
 {
-    if (!m_autoTranslateAppImages || QGuiApplication::platformName() == QLatin1String("offscreen")) {
+    if (m_appImageBackfillRunning || !m_autoTranslateAppImages
+        || QGuiApplication::platformName() == QLatin1String("offscreen")) {
         return;
     }
 
@@ -638,47 +595,59 @@ void MainWindow::backfillMissingAppImageTranslations()
         return;
     }
 
-    QThread *worker = QThread::create([this, pending]() mutable {
-        bool anyUpdated = false;
+    m_appImageBackfillRunning = true;
+    const QString appImgRoot = m_appImageManager.rootDir();
+    QPointer<MainWindow> guard(this);
+    QThread *worker = QThread::create([guard, appImgRoot, pending = std::move(pending)]() mutable {
+        AppImageManager localMgr(appImgRoot);
         QVector<PendingTrans> updatedList;
         for (PendingTrans &item : pending) {
+            if (!guard) {
+                return;
+            }
             QString en = item.commentEn;
             QString es = item.commentEs;
             AppImageManager::populateBilingualComments(en, es, QString(), true);
-            if (m_appImageManager.updateBilingualComments(item.slug, en, es)) {
+            if (localMgr.updateBilingualComments(item.slug, en, es)) {
                 item.commentEn = en;
                 item.commentEs = es;
                 updatedList.append(item);
-                anyUpdated = true;
             }
         }
-        if (!anyUpdated) {
+        if (!guard) {
             return;
         }
         QMetaObject::invokeMethod(
-            this,
-            [this, updatedList]() {
+            guard,
+            [guard, updatedList = std::move(updatedList)]() {
+                if (!guard) {
+                    return;
+                }
+                guard->m_appImageBackfillRunning = false;
+                if (updatedList.isEmpty()) {
+                    return;
+                }
                 for (const PendingTrans &u : updatedList) {
-                    for (InstalledAppImage &rec : m_installedAppImages) {
+                    for (InstalledAppImage &rec : guard->m_installedAppImages) {
                         if (rec.slug == u.slug) {
                             rec.comment = u.commentEn;
                             rec.commentEs = u.commentEs;
                             rec.commentBilingualChecked = true;
                         }
                     }
-                    for (DesktopAppInfo &app : m_apps) {
+                    for (DesktopAppInfo &app : guard->m_apps) {
                         if (app.origin == AppOrigin::AppImage && app.appImageSlug == u.slug) {
                             app.comment = u.commentEn;
                             app.commentEs = u.commentEs;
                         }
                     }
                 }
-                populateAppImagesTab();
-                populateSelectedApp();
+                guard->populateAppImagesTab();
+                guard->populateSelectedApp();
             },
             Qt::QueuedConnection);
     });
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    trackWorkerThread(worker);
     worker->start();
 }
 
@@ -1077,46 +1046,55 @@ void MainWindow::onAppImageUninstallClicked()
                         QStringLiteral("APPIMAGE"),
                         tr("Uninstalling AppImage %1 (%2)…").arg(appCopy.name, appCopy.appImageRootDir));
 
-    QThread *worker = QThread::create([this, appCopy, plan, removeUserTraces, createBackup, sudoPassword]() mutable {
+    QPointer<MainWindow> guard(this);
+    const QString homeDir = QDir::homePath();
+    const QString appImgRoot = m_appImageManager.rootDir();
+    QThread *worker = QThread::create([guard, homeDir, appImgRoot, appCopy, plan, removeUserTraces, createBackup, sudoPassword = std::move(sudoPassword)]() mutable {
+        UninstallEngine localEngine(homeDir, appImgRoot);
         const UninstallEngine::UninstallResult res =
-            m_uninstallEngine.execute(appCopy, plan, removeUserTraces, createBackup, sudoPassword, false);
+            localEngine.execute(appCopy, plan, removeUserTraces, createBackup, sudoPassword, false);
         sudoPassword.fill(QChar::Null);
+        if (!guard) {
+            return;
+        }
 
         QMetaObject::invokeMethod(
-            this,
-            [this, appCopy, res]() {
-                m_uninstallBusy = false;
-                m_rescanButton->setEnabled(true);
+            guard,
+            [guard, appCopy, res]() {
+                if (!guard) {
+                    return;
+                }
+                guard->m_uninstallBusy = false;
+                guard->m_rescanButton->setEnabled(true);
                 for (const QString &line : res.logLines) {
-                    appendStructuredLog(LogLevel::Detail, QStringLiteral("APPIMAGE"), line);
+                    guard->appendStructuredLog(LogLevel::Detail, QStringLiteral("APPIMAGE"), line);
                 }
                 if (res.success) {
-                    appendStructuredLog(LogLevel::Success, QStringLiteral("APPIMAGE"), res.summary);
-                    showMessage(KMessageWidget::Positive, res.summary + QLatin1Char('.'), true);
-                    if (!isActiveWindow()) {
-                        notify(tr("Nexoid — Uninstalled %1").arg(appCopy.name), res.summary);
+                    guard->appendStructuredLog(LogLevel::Success, QStringLiteral("APPIMAGE"), res.summary);
+                    guard->showMessage(KMessageWidget::Positive, res.summary + QLatin1Char('.'), true);
+                    if (!guard->isActiveWindow()) {
+                        guard->notify(MainWindow::tr("Nexoid — Uninstalled %1").arg(appCopy.name), res.summary);
                     }
                 } else {
-                    appendStructuredLog(LogLevel::Error, QStringLiteral("APPIMAGE"), res.error);
-                    showMessage(KMessageWidget::Error,
-                                tr("Failed to uninstall %1: %2").arg(appCopy.name, res.error),
-                                true);
+                    guard->appendStructuredLog(LogLevel::Error, QStringLiteral("APPIMAGE"), res.error);
+                    guard->showMessage(KMessageWidget::Error,
+                                       MainWindow::tr("Failed to uninstall %1: %2").arg(appCopy.name, res.error),
+                                       true);
                 }
 
-                rescanAll();
+                guard->rescanAll();
 
                 if (res.success && res.desktopRefreshRecommended) {
-                    promptAndRunKdeRefresh(
-                        tr("%1 was uninstalled. Refresh KDE Plasma to update the application launcher and icon caches.")
+                    guard->promptAndRunKdeRefresh(
+                        MainWindow::tr("%1 was uninstalled. Refresh KDE Plasma to update the application launcher and icon caches.")
                             .arg(appCopy.name),
                         res.detectedDesktopFiles);
                 }
             },
             Qt::QueuedConnection);
     });
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    trackWorkerThread(worker);
     worker->start();
-    sudoPassword.fill(QChar::Null);
 }
 
 void MainWindow::showInstallAppImageDialog(const QString &initialFilePath)
@@ -1191,7 +1169,8 @@ void MainWindow::showInstallAppImageDialog(const QString &initialFilePath)
     scroll->setStyleSheet(buildTransparentScrollAreaCss(QStringLiteral("appImageDialogScroll"), activeAccent));
 
     auto *body = new QWidget(scroll);
-    body->setStyleSheet(QStringLiteral("background: transparent;"));
+    body->setObjectName(QStringLiteral("appImageInstallBody"));
+    body->setStyleSheet(QStringLiteral("QWidget#appImageInstallBody { background: transparent; }"));
     auto *bodyLayout = new QVBoxLayout(body);
     bodyLayout->setContentsMargins(0, 0, 4, 0);
     bodyLayout->setSpacing(10);
@@ -1276,7 +1255,8 @@ void MainWindow::showInstallAppImageDialog(const QString &initialFilePath)
     form->addRow(tr("Version:"), versionEdit);
 
     auto *commentWrap = new QWidget(metaCard);
-    commentWrap->setStyleSheet(QStringLiteral("background: transparent;"));
+    commentWrap->setObjectName(QStringLiteral("appImageCommentWrap"));
+    commentWrap->setStyleSheet(QStringLiteral("QWidget#appImageCommentWrap { background: transparent; }"));
     auto *commentWrapLayout = new QVBoxLayout(commentWrap);
     commentWrapLayout->setContentsMargins(0, 0, 0, 0);
     commentWrapLayout->setSpacing(3);
@@ -1467,24 +1447,28 @@ void MainWindow::showInstallAppImageDialog(const QString &initialFilePath)
 
         const bool allowNet = m_autoTranslateAppImages
             && QGuiApplication::platformName() != QLatin1String("offscreen");
-        QThread *worker = QThread::create([dlgPtr, state, myGen, filePath, allowNet, this, inspectStatusLbl,
+        QPointer<MainWindow> winGuard(this);
+        QThread *worker = QThread::create([winGuard, dlgPtr, state, myGen, filePath, allowNet, inspectStatusLbl,
                                            nameEdit, slugEdit, versionEdit, commentEdit, commentAltPreview,
                                            categoryPicker, body, bodyLayout, updateInstallReadiness,
                                            refreshPreviewIcon]() {
             const AppImageInspection insp = AppImageManager::inspectAppImage(filePath, true, allowNet);
+            if (!winGuard) {
+                return;
+            }
             QMetaObject::invokeMethod(
-                this,
-                [dlgPtr, state, myGen, insp, this, inspectStatusLbl, nameEdit, slugEdit,
+                winGuard,
+                [winGuard, dlgPtr, state, myGen, insp, inspectStatusLbl, nameEdit, slugEdit,
                  versionEdit, commentEdit, commentAltPreview, categoryPicker, body, bodyLayout,
                  updateInstallReadiness, refreshPreviewIcon]() {
-                    if (!dlgPtr || state->gen.load() != myGen) {
+                    if (!winGuard || !dlgPtr || state->gen.load() != myGen) {
                         return;
                     }
                     state->inspecting = false;
                     state->inspection = insp;
                     if (!insp.valid) {
                         inspectStatusLbl->setStyleSheet(
-                            QStringLiteral("color: %1; background: transparent;").arg(m_critColor.name()));
+                            QStringLiteral("color: %1; background: transparent;").arg(winGuard->m_critColor.name()));
                         inspectStatusLbl->setText(insp.error);
                         refreshPreviewIcon();
                         updateInstallReadiness();
@@ -1492,13 +1476,13 @@ void MainWindow::showInstallAppImageDialog(const QString &initialFilePath)
                     }
 
                     const QString typeStr = insp.appImageType > 0
-                        ? tr("Type %1").arg(insp.appImageType)
-                        : tr("AppImage");
+                        ? MainWindow::tr("Type %1").arg(insp.appImageType)
+                        : MainWindow::tr("AppImage");
                     inspectStatusLbl->setStyleSheet(
-                        QStringLiteral("color: %1; background: transparent;").arg(m_posColor.name()));
+                        QStringLiteral("color: %1; background: transparent;").arg(winGuard->m_posColor.name()));
                     inspectStatusLbl->setText(
-                        tr("Valid AppImage (%1) · %2 · SHA-256: %3…")
-                            .arg(typeStr, formatSize(insp.fileSizeBytes), insp.sha256.left(12)));
+                        MainWindow::tr("Valid AppImage (%1) · %2 · SHA-256: %3…")
+                            .arg(typeStr, MainWindow::formatSize(insp.fileSizeBytes), insp.sha256.left(12)));
 
                     nameEdit->setText(insp.name);
                     state->slugManuallyEdited = false;
@@ -1508,7 +1492,7 @@ void MainWindow::showInstallAppImageDialog(const QString &initialFilePath)
                     }
                     versionEdit->setText(insp.version);
                     state->commentManuallyEdited = false;
-                    const bool isEs = (m_language == QLatin1String("es_ES"));
+                    const bool isEs = (winGuard->m_language == QLatin1String("es_ES"));
                     const QString displayComment = isEs
                         ? (!insp.commentEs.isEmpty() ? insp.commentEs : insp.comment)
                         : (!insp.comment.isEmpty() ? insp.comment : insp.commentEs);
@@ -1520,8 +1504,8 @@ void MainWindow::showInstallAppImageDialog(const QString &initialFilePath)
                     if (!otherComment.isEmpty() && otherComment.compare(displayComment, Qt::CaseInsensitive) != 0) {
                         commentAltPreview->setText(
                             isEs
-                                ? tr("English (.desktop Comment): %1").arg(otherComment)
-                                : tr("Spanish (.desktop Comment[es]): %1").arg(otherComment));
+                                ? MainWindow::tr("English (.desktop Comment): %1").arg(otherComment)
+                                : MainWindow::tr("Spanish (.desktop Comment[es]): %1").arg(otherComment));
                         commentAltPreview->show();
                     } else {
                         commentAltPreview->hide();
@@ -1540,7 +1524,7 @@ void MainWindow::showInstallAppImageDialog(const QString &initialFilePath)
                 },
                 Qt::QueuedConnection);
         });
-        connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+        trackWorkerThread(worker);
         worker->start();
     };
 
@@ -1661,7 +1645,9 @@ void MainWindow::showInstallAppImageDialog(const QString &initialFilePath)
 
     const bool allowNetInstall = m_autoTranslateAppImages
         && QGuiApplication::platformName() != QLatin1String("offscreen");
-    QThread *worker = QThread::create([this, req, sudoPassword, uiIsEs, allowNetInstall]() mutable {
+    const QString appImgRoot = m_appImageManager.rootDir();
+    QPointer<MainWindow> guard(this);
+    QThread *worker = QThread::create([guard, appImgRoot, req, sudoPassword = std::move(sudoPassword), uiIsEs, allowNetInstall]() mutable {
         if (allowNetInstall && (!req.comment.isEmpty() || !req.commentEs.isEmpty())) {
             AppImageManager::populateBilingualComments(
                 req.comment, req.commentEs, uiIsEs ? QStringLiteral("es") : QStringLiteral("en"), true);
@@ -1670,43 +1656,50 @@ void MainWindow::showInstallAppImageDialog(const QString &initialFilePath)
         } else if (!req.commentEs.isEmpty() && req.comment.isEmpty()) {
             req.comment = req.commentEs;
         }
-        const AppImageOperationResult res = m_appImageManager.install(req, sudoPassword);
+        AppImageManager localMgr(appImgRoot);
+        const AppImageOperationResult res = localMgr.install(req, sudoPassword);
         sudoPassword.fill(QChar::Null);
+        if (!guard) {
+            return;
+        }
 
         QMetaObject::invokeMethod(
-            this,
-            [this, req, res]() {
-                m_appImageActionBusy = false;
-                m_rescanButton->setEnabled(true);
+            guard,
+            [guard, req, res]() {
+                if (!guard) {
+                    return;
+                }
+                guard->m_appImageActionBusy = false;
+                guard->m_rescanButton->setEnabled(true);
 
                 for (const QString &line : res.logLines) {
-                    appendStructuredLog(LogLevel::Detail, QStringLiteral("APPIMAGE"), line);
+                    guard->appendStructuredLog(LogLevel::Detail, QStringLiteral("APPIMAGE"), line);
                 }
 
                 if (res.success) {
-                    appendStructuredLog(LogLevel::Success, QStringLiteral("APPIMAGE"), res.summary);
-                    showMessage(KMessageWidget::Positive, res.summary + QLatin1Char('.'), true);
-                    if (!isActiveWindow()) {
-                        notify(tr("Nexoid — Installed %1").arg(res.record.name), res.summary);
+                    guard->appendStructuredLog(LogLevel::Success, QStringLiteral("APPIMAGE"), res.summary);
+                    guard->showMessage(KMessageWidget::Positive, res.summary + QLatin1Char('.'), true);
+                    if (!guard->isActiveWindow()) {
+                        guard->notify(MainWindow::tr("Nexoid — Installed %1").arg(res.record.name), res.summary);
                     }
-                    rescanAll(res.record.desktopId);
+                    guard->rescanAll(res.record.desktopId);
                     if (res.desktopRefreshRecommended) {
-                        promptAndRunKdeRefresh(
-                            tr("%1 was installed into %2 with a new desktop entry. Refresh KDE Plasma so it appears immediately in the launcher.")
+                        guard->promptAndRunKdeRefresh(
+                            MainWindow::tr("%1 was installed into %2 with a new desktop entry. Refresh KDE Plasma so it appears immediately in the launcher.")
                                 .arg(res.record.name, res.record.rootDir),
                             res.detectedDesktopFiles);
                     }
                 } else {
-                    appendStructuredLog(LogLevel::Error, QStringLiteral("APPIMAGE"), res.error);
-                    showMessage(KMessageWidget::Error,
-                                tr("Failed to install %1: %2").arg(req.name, res.error),
-                                true);
-                    updateAppImageActionButtons();
+                    guard->appendStructuredLog(LogLevel::Error, QStringLiteral("APPIMAGE"), res.error);
+                    guard->showMessage(KMessageWidget::Error,
+                                       MainWindow::tr("Failed to install %1: %2").arg(req.name, res.error),
+                                       true);
+                    guard->updateAppImageActionButtons();
                 }
             },
             Qt::QueuedConnection);
     });
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    trackWorkerThread(worker);
     worker->start();
     sudoPassword.fill(QChar::Null);
 }
@@ -1802,7 +1795,8 @@ void MainWindow::showUpdateAppImageDialog(const QString &slug)
     scroll->setStyleSheet(buildTransparentScrollAreaCss(QStringLiteral("appImageUpdateScroll"), activeAccent));
 
     auto *body = new QWidget(scroll);
-    body->setStyleSheet(QStringLiteral("background: transparent;"));
+    body->setObjectName(QStringLiteral("appImageUpdateBody"));
+    body->setStyleSheet(QStringLiteral("QWidget#appImageUpdateBody { background: transparent; }"));
     auto *bodyLayout = new QVBoxLayout(body);
     bodyLayout->setContentsMargins(0, 0, 4, 0);
     bodyLayout->setSpacing(10);
@@ -1894,7 +1888,8 @@ void MainWindow::showUpdateAppImageDialog(const QString &slug)
     form->addRow(tr("Version:"), versionEdit);
 
     auto *commentWrap = new QWidget(cmpCard);
-    commentWrap->setStyleSheet(QStringLiteral("background: transparent;"));
+    commentWrap->setObjectName(QStringLiteral("appImageUpdateCommentWrap"));
+    commentWrap->setStyleSheet(QStringLiteral("QWidget#appImageUpdateCommentWrap { background: transparent; }"));
     auto *commentWrapLayout = new QVBoxLayout(commentWrap);
     commentWrapLayout->setContentsMargins(0, 0, 0, 0);
     commentWrapLayout->setSpacing(3);
@@ -2056,24 +2051,28 @@ void MainWindow::showUpdateAppImageDialog(const QString &slug)
 
         const bool allowNet = m_autoTranslateAppImages
             && QGuiApplication::platformName() != QLatin1String("offscreen");
-        QThread *worker = QThread::create([dlgPtr, state, myGen, filePath, existing, allowNet, this,
+        QPointer<MainWindow> winGuard(this);
+        QThread *worker = QThread::create([winGuard, dlgPtr, state, myGen, filePath, existing, allowNet,
                                            inspectStatusLbl, cmpSummaryLbl, iconLbl,
                                            versionEdit, commentEdit, commentAltPreview,
                                            body, bodyLayout, updateDesktopCheck, updateIconCheck, updateBtn]() {
             const AppImageInspection insp = AppImageManager::inspectAppImage(filePath, true, allowNet);
+            if (!winGuard) {
+                return;
+            }
             QMetaObject::invokeMethod(
-                this,
-                [dlgPtr, state, myGen, insp, existing, this, inspectStatusLbl, cmpSummaryLbl,
+                winGuard,
+                [winGuard, dlgPtr, state, myGen, insp, existing, inspectStatusLbl, cmpSummaryLbl,
                  iconLbl, versionEdit, commentEdit, commentAltPreview,
                  body, bodyLayout, updateDesktopCheck, updateIconCheck, updateBtn]() {
-                    if (!dlgPtr || state->gen.load() != myGen) {
+                    if (!winGuard || !dlgPtr || state->gen.load() != myGen) {
                         return;
                     }
                     state->inspecting = false;
                     state->inspection = insp;
                     if (!insp.valid) {
                         inspectStatusLbl->setStyleSheet(
-                            QStringLiteral("color: %1; background: transparent;").arg(m_critColor.name()));
+                            QStringLiteral("color: %1; background: transparent;").arg(winGuard->m_critColor.name()));
                         inspectStatusLbl->setText(insp.error);
                         updateBtn->setEnabled(false);
                         return;
@@ -2082,22 +2081,22 @@ void MainWindow::showUpdateAppImageDialog(const QString &slug)
                     const bool sameHash = !existing.sha256.isEmpty() && insp.sha256 == existing.sha256;
                     inspectStatusLbl->setStyleSheet(
                         QStringLiteral("color: %1; background: transparent;")
-                            .arg(sameHash ? m_warnColor.name() : m_posColor.name()));
+                            .arg(sameHash ? winGuard->m_warnColor.name() : winGuard->m_posColor.name()));
                     inspectStatusLbl->setText(
                         sameHash
-                            ? tr("Identical SHA-256 checksum (%1…) — this is the exact same AppImage binary, but you can still re-apply/refresh it.")
+                            ? MainWindow::tr("Identical SHA-256 checksum (%1…) — this is the exact same AppImage binary, but you can still re-apply/refresh it.")
                                   .arg(insp.sha256.left(12))
-                            : tr("New valid AppImage ready · %1 · SHA-256: %2…")
-                                  .arg(formatSize(insp.fileSizeBytes), insp.sha256.left(12)));
+                            : MainWindow::tr("New valid AppImage ready · %1 · SHA-256: %2…")
+                                  .arg(MainWindow::formatSize(insp.fileSizeBytes), insp.sha256.left(12)));
 
                     const QString oldVer = existing.version.isEmpty() ? QStringLiteral("—") : existing.version;
                     const QString newVer = insp.version.isEmpty() ? QStringLiteral("—") : insp.version;
                     cmpSummaryLbl->setText(
-                        tr("Version: %1 → %2 · Size: %3 → %4\nTarget: %5")
+                        MainWindow::tr("Version: %1 → %2 · Size: %3 → %4\nTarget: %5")
                             .arg(oldVer,
                                  newVer,
-                                 formatSize(existing.appImageSizeBytes),
-                                 formatSize(insp.fileSizeBytes),
+                                 MainWindow::formatSize(existing.appImageSizeBytes),
+                                 MainWindow::formatSize(insp.fileSizeBytes),
                                  existing.appImagePath));
 
                     if (updateIconCheck->isChecked() && !insp.iconBytes.isEmpty()) {
@@ -2114,7 +2113,7 @@ void MainWindow::showUpdateAppImageDialog(const QString &slug)
                             versionEdit->setText(insp.version);
                         }
                         if (commentEdit->text().trimmed().isEmpty()) {
-                            const bool isEs = (m_language == QLatin1String("es_ES"));
+                            const bool isEs = (winGuard->m_language == QLatin1String("es_ES"));
                             const QString locNewComment = isEs
                                 ? (!insp.commentEs.isEmpty() ? insp.commentEs : insp.comment)
                                 : (!insp.comment.isEmpty() ? insp.comment : insp.commentEs);
@@ -2127,8 +2126,8 @@ void MainWindow::showUpdateAppImageDialog(const QString &slug)
                                     && otherNewComment.compare(locNewComment, Qt::CaseInsensitive) != 0) {
                                     commentAltPreview->setText(
                                         isEs
-                                            ? tr("English (.desktop Comment): %1").arg(otherNewComment)
-                                            : tr("Spanish (.desktop Comment[es]): %1").arg(otherNewComment));
+                                            ? MainWindow::tr("English (.desktop Comment): %1").arg(otherNewComment)
+                                            : MainWindow::tr("Spanish (.desktop Comment[es]): %1").arg(otherNewComment));
                                     commentAltPreview->show();
                                 } else {
                                     commentAltPreview->hide();
@@ -2149,7 +2148,7 @@ void MainWindow::showUpdateAppImageDialog(const QString &slug)
                 },
                 Qt::QueuedConnection);
         });
-        connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+        trackWorkerThread(worker);
         worker->start();
     };
 
@@ -2253,7 +2252,9 @@ void MainWindow::showUpdateAppImageDialog(const QString &slug)
 
     const bool allowNetUpdate = m_autoTranslateAppImages
         && QGuiApplication::platformName() != QLatin1String("offscreen");
-    QThread *worker = QThread::create([this, existing, req, sudoPassword, uiIsEsUpdate, allowNetUpdate]() mutable {
+    const QString appImgRoot = m_appImageManager.rootDir();
+    QPointer<MainWindow> guard(this);
+    QThread *worker = QThread::create([guard, appImgRoot, existing, req, sudoPassword = std::move(sudoPassword), uiIsEsUpdate, allowNetUpdate]() mutable {
         if (req.updateDesktopEntry && allowNetUpdate
             && (!req.overrideComment.isEmpty() || !req.overrideCommentEs.isEmpty())) {
             AppImageManager::populateBilingualComments(
@@ -2268,43 +2269,49 @@ void MainWindow::showUpdateAppImageDialog(const QString &slug)
                 req.overrideComment = req.overrideCommentEs;
             }
         }
-        const AppImageOperationResult res = m_appImageManager.update(req, sudoPassword);
+        AppImageManager localMgr(appImgRoot);
+        const AppImageOperationResult res = localMgr.update(req, sudoPassword);
         sudoPassword.fill(QChar::Null);
+        if (!guard) {
+            return;
+        }
 
         QMetaObject::invokeMethod(
-            this,
-            [this, existing, res]() {
-                m_appImageActionBusy = false;
-                m_rescanButton->setEnabled(true);
+            guard,
+            [guard, existing, res]() {
+                if (!guard) {
+                    return;
+                }
+                guard->m_appImageActionBusy = false;
+                guard->m_rescanButton->setEnabled(true);
 
                 for (const QString &line : res.logLines) {
-                    appendStructuredLog(LogLevel::Detail, QStringLiteral("APPIMAGE"), line);
+                    guard->appendStructuredLog(LogLevel::Detail, QStringLiteral("APPIMAGE"), line);
                 }
 
                 if (res.success) {
-                    appendStructuredLog(LogLevel::Success, QStringLiteral("APPIMAGE"), res.summary);
-                    showMessage(KMessageWidget::Positive, res.summary + QLatin1Char('.'), true);
-                    if (!isActiveWindow()) {
-                        notify(tr("Nexoid — Updated %1").arg(res.record.name), res.summary);
+                    guard->appendStructuredLog(LogLevel::Success, QStringLiteral("APPIMAGE"), res.summary);
+                    guard->showMessage(KMessageWidget::Positive, res.summary + QLatin1Char('.'), true);
+                    if (!guard->isActiveWindow()) {
+                        guard->notify(MainWindow::tr("Nexoid — Updated %1").arg(res.record.name), res.summary);
                     }
-                    rescanAll(res.record.desktopId);
+                    guard->rescanAll(res.record.desktopId);
                     if (res.desktopRefreshRecommended) {
-                        promptAndRunKdeRefresh(
-                            tr("%1 was updated and its desktop entry was refreshed. Refresh KDE Plasma to update launcher icons and caches.")
+                        guard->promptAndRunKdeRefresh(
+                            MainWindow::tr("%1 was updated and its desktop entry was refreshed. Refresh KDE Plasma to update launcher icons and caches.")
                                 .arg(res.record.name),
                             res.detectedDesktopFiles);
                     }
                 } else {
-                    appendStructuredLog(LogLevel::Error, QStringLiteral("APPIMAGE"), res.error);
-                    showMessage(KMessageWidget::Error,
-                                tr("Failed to update %1: %2").arg(existing.name, res.error),
-                                true);
-                    updateAppImageActionButtons();
+                    guard->appendStructuredLog(LogLevel::Error, QStringLiteral("APPIMAGE"), res.error);
+                    guard->showMessage(KMessageWidget::Error,
+                                       MainWindow::tr("Failed to update %1: %2").arg(existing.name, res.error),
+                                       true);
+                    guard->updateAppImageActionButtons();
                 }
             },
             Qt::QueuedConnection);
     });
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    trackWorkerThread(worker);
     worker->start();
-    sudoPassword.fill(QChar::Null);
 }

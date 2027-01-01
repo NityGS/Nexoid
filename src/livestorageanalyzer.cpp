@@ -1,5 +1,6 @@
 #include "livestorageanalyzer.h"
 
+#include <QByteArray>
 #include <QCoreApplication>
 #include <QDir>
 #include <QDirIterator>

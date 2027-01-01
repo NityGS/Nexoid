@@ -249,23 +249,29 @@ void MainWindow::promptAndRunKdeRefresh(const QString &contextSummary, const QSt
     showMessage(KMessageWidget::Information, tr("Refreshing KDE Plasma desktop…"), false);
     appendLog(tr("  Running built-in KDE desktop refresh…"));
 
-    QThread *worker = QThread::create([this]() {
+    QPointer<MainWindow> guard(this);
+    QThread *worker = QThread::create([guard]() {
         const KdeRefreshEngine::RefreshResult refresh = KdeRefreshEngine::refreshKdeDesktop();
-
+        if (!guard) {
+            return;
+        }
         QMetaObject::invokeMethod(
-            this,
-            [this, refresh]() {
-                m_kdeRefreshBusy = false;
-                endWindowLoading(QStringLiteral("kde_refresh"));
-                for (const QString &line : refresh.logLines) {
-                    appendLog(line);
+            guard,
+            [guard, refresh]() {
+                if (!guard) {
+                    return;
                 }
-                showMessage(KMessageWidget::Positive, tr("KDE Plasma desktop refreshed."), true);
-                rescanAll();
+                guard->m_kdeRefreshBusy = false;
+                guard->endWindowLoading(QStringLiteral("kde_refresh"));
+                for (const QString &line : refresh.logLines) {
+                    guard->appendLog(line);
+                }
+                guard->showMessage(KMessageWidget::Positive, MainWindow::tr("KDE Plasma desktop refreshed."), true);
+                guard->rescanAll();
             },
             Qt::QueuedConnection);
     });
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    trackWorkerThread(worker);
     worker->start();
 }
 
@@ -313,92 +319,99 @@ void MainWindow::checkForUpdates(bool userInitiated)
 
     const QString currentVer = QCoreApplication::applicationVersion();
     const bool wantsSpanish = (m_language == QLatin1String("es_ES"));
-    QThread *worker = QThread::create([this, currentVer, userInitiated, wantsSpanish]() {
+    QPointer<MainWindow> guard(this);
+    QThread *worker = QThread::create([guard, currentVer, userInitiated, wantsSpanish]() {
         const ReleaseUpdateInfo info = SelfUpdateEngine::fetchLatestRelease(
             currentVer,
             QString::fromLatin1(SelfUpdateEngine::kDefaultReleasesApiUrl),
             wantsSpanish);
+        if (!guard) {
+            return;
+        }
 
         QMetaObject::invokeMethod(
-            this,
-            [this, info, userInitiated]() {
-                m_updateCheckBusy = false;
+            guard,
+            [guard, info, userInitiated]() {
+                if (!guard) {
+                    return;
+                }
+                guard->m_updateCheckBusy = false;
 
                 if (!info.ok) {
                     if (userInitiated) {
-                        showMessage(KMessageWidget::Warning,
-                                    tr("Could not check for updates: %1").arg(info.error),
-                                    true);
+                        guard->showMessage(KMessageWidget::Warning,
+                                           MainWindow::tr("Could not check for updates: %1").arg(info.error),
+                                           true);
                     }
                     return;
                 }
 
                 if (!info.updateAvailable) {
                     if (userInitiated) {
-                        showMessage(KMessageWidget::Positive,
-                                    tr("Nexoid v%1 is up to date.").arg(info.currentVersion),
-                                    true);
+                        guard->showMessage(KMessageWidget::Positive,
+                                           MainWindow::tr("Nexoid v%1 is up to date.").arg(info.currentVersion),
+                                           true);
                     }
                     return;
                 }
 
-                m_pendingUpdateInfo = info;
-                appendLog(tr("[%1] Nexoid update available: v%2 → %3 (%4)")
-                              .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")),
-                                   info.currentVersion,
-                                   info.latestTag,
-                                   info.htmlUrl));
+                guard->m_pendingUpdateInfo = info;
+                guard->appendLog(MainWindow::tr("[%1] Nexoid update available: v%2 → %3 (%4)")
+                                     .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")),
+                                          info.currentVersion,
+                                          info.latestTag,
+                                          info.htmlUrl));
 
                 if (userInitiated) {
-                    if (m_updateBannerHideTimer) {
-                        m_updateBannerHideTimer->stop();
+                    if (guard->m_updateBannerHideTimer) {
+                        guard->m_updateBannerHideTimer->stop();
                     }
-                    m_messageWidget->animatedHide();
-                    showUpdateDialog(info);
+                    guard->m_messageWidget->animatedHide();
+                    guard->showUpdateDialog(info);
                     return;
                 }
 
-                if (!m_updateBannerAction) {
-                    m_updateBannerAction = new QAction(
+                if (!guard->m_updateBannerAction) {
+                    guard->m_updateBannerAction = new QAction(
                         QIcon::fromTheme(QStringLiteral("view-refresh")),
-                        tr("Update…"),
-                        this);
-                    connect(m_updateBannerAction, &QAction::triggered, this, [this]() {
-                        if (m_pendingUpdateInfo.ok && m_pendingUpdateInfo.updateAvailable) {
-                            if (m_updateBannerHideTimer) {
-                                m_updateBannerHideTimer->stop();
+                        MainWindow::tr("Update…"),
+                        guard);
+                    connect(guard->m_updateBannerAction, &QAction::triggered, guard, [guard]() {
+                        if (guard && guard->m_pendingUpdateInfo.ok && guard->m_pendingUpdateInfo.updateAvailable) {
+                            if (guard->m_updateBannerHideTimer) {
+                                guard->m_updateBannerHideTimer->stop();
                             }
-                            if (m_messageWidget) {
-                                m_messageWidget->animatedHide();
+                            if (guard->m_messageWidget) {
+                                guard->m_messageWidget->animatedHide();
                             }
-                            showUpdateDialog(m_pendingUpdateInfo);
+                            guard->showUpdateDialog(guard->m_pendingUpdateInfo);
                         }
                     });
                 }
-                m_updateBannerAction->setText(tr("Update to %1…").arg(info.latestTag));
-                m_messageWidget->removeAction(m_updateBannerAction);
-                m_messageWidget->setWordWrap(false);
-                m_messageWidget->setMessageType(KMessageWidget::Information);
-                m_messageWidget->setText(
-                    tr("A new version of Nexoid (%1) is available (installed: v%2).")
+                guard->m_updateBannerAction->setText(MainWindow::tr("Update to %1…").arg(info.latestTag));
+                guard->m_messageWidget->removeAction(guard->m_updateBannerAction);
+                guard->m_messageWidget->setWordWrap(false);
+                guard->m_messageWidget->setMessageType(KMessageWidget::Information);
+                guard->m_messageWidget->setText(
+                    MainWindow::tr("A new version of Nexoid (%1) is available (installed: v%2).")
                         .arg(info.latestTag, info.currentVersion));
-                m_messageWidget->setCloseButtonVisible(false);
-                m_messageWidget->addAction(m_updateBannerAction);
-                polishMessageWidgetButtons(m_messageWidget);
-                if (!m_messageWidget->isVisible()) {
-                    m_messageWidget->animatedShow();
+                guard->m_messageWidget->setCloseButtonVisible(false);
+                guard->m_messageWidget->addAction(guard->m_updateBannerAction);
+                polishMessageWidgetButtons(guard->m_messageWidget);
+                if (!guard->m_messageWidget->isVisible()) {
+                    guard->m_messageWidget->animatedShow();
                 }
-                if (m_messageHideTimer) {
-                    m_messageHideTimer->stop();
+                if (guard->m_messageHideTimer) {
+                    guard->m_messageHideTimer->stop();
                 }
-                if (m_updateBannerHideTimer) {
-                    m_updateBannerHideTimer->start(5000);
+                if (guard->m_updateBannerHideTimer) {
+                    guard->m_updateBannerHideTimer->start(5000);
                 }
                 UiSound::play(UiSound::Cue::Message);
             },
             Qt::QueuedConnection);
     });
-    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    trackWorkerThread(worker);
     worker->start();
 }
 
@@ -1050,7 +1063,7 @@ void MainWindow::showUpdateDialog(const ReleaseUpdateInfo &info)
 
         QPointer<MainWindow> winGuard(this);
         QPointer<QDialog> guard(&dialog);
-        QThread *worker = QThread::create([winGuard, guard, env, info, sudoPassword, statusLbl, resultBanner, progressBar, progressPctLbl, updateBtn, restartBtn, closeBtn, refitDialogHeight, relaunchTarget]() mutable {
+        QThread *worker = QThread::create([winGuard, guard, env, info, sudoPassword = std::move(sudoPassword), statusLbl, resultBanner, progressBar, progressPctLbl, updateBtn, restartBtn, closeBtn, refitDialogHeight, relaunchTarget]() mutable {
             auto onProgress = [winGuard, guard, statusLbl, progressBar, progressPctLbl, refitDialogHeight](int pct, const QString &stage) {
                 QMetaObject::invokeMethod(
                     winGuard,
@@ -1760,6 +1773,36 @@ void MainWindow::onSettings()
     muteUiSoundsHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
     addSettingPair(generalLayout, muteUiSoundsCheck, muteUiSoundsHint);
 
+    auto *resetSettingsDivider = new QFrame(generalBox);
+    resetSettingsDivider->setFrameShape(QFrame::NoFrame);
+    resetSettingsDivider->setFixedHeight(1);
+    resetSettingsDivider->setStyleSheet(QStringLiteral("background-color: %1; border: none;").arg(borderCol));
+    generalLayout->addWidget(resetSettingsDivider);
+
+    auto *resetSettingsRow = new QHBoxLayout();
+    resetSettingsRow->setContentsMargins(0, 0, 0, 0);
+    resetSettingsRow->setSpacing(10);
+
+    auto *resetSettingsLabel = new QLabel(generalBox);
+    resetSettingsRow->addWidget(resetSettingsLabel, 1, Qt::AlignVCenter);
+
+    auto *resetSettingsBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-undo")), QString(), generalBox);
+    resetSettingsBtn->setIconSize(QSize(16, 16));
+    resetSettingsBtn->setMinimumHeight(28);
+    resetSettingsRow->addWidget(resetSettingsBtn, 0, Qt::AlignVCenter);
+
+    auto *resetSettingsGroup = new QVBoxLayout();
+    resetSettingsGroup->setContentsMargins(0, 0, 0, 0);
+    resetSettingsGroup->setSpacing(4);
+    resetSettingsGroup->addLayout(resetSettingsRow);
+
+    auto *resetSettingsHint = new QLabel(generalBox);
+    resetSettingsHint->setFont(hintFont);
+    resetSettingsHint->setWordWrap(true);
+    resetSettingsHint->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(mutedCol));
+    resetSettingsGroup->addWidget(resetSettingsHint);
+    generalLayout->addLayout(resetSettingsGroup);
+
     contentLayout->addWidget(generalBox);
 
     // ---- AppImages card (Auto-delete source .AppImage + Auto-translate descriptions) ----
@@ -2196,6 +2239,16 @@ void MainWindow::onSettings()
         muteUiSoundsCheck->setText(tr("Mute internal UI sounds"));
         muteUiSoundsHint->setText(
             tr("Disable KDE Ocean notification, confirmation, and startup sounds inside Nexoid."));
+        resetSettingsLabel->setText(tr("Reset settings to defaults"));
+        resetSettingsBtn->setText(tr("Reset Defaults…"));
+        resetSettingsHint->setText(
+            tr("Restore all Nexoid settings to their default values without changing your interface language or deleting any apps, AppImages, backups, exclusions, or history."));
+        const bool hasCustomSettings = hasNonDefaultPreferences();
+        resetSettingsBtn->setEnabled(hasCustomSettings);
+        resetSettingsBtn->setToolTip(
+            hasCustomSettings
+                ? tr("Restore all Nexoid settings to their default values")
+                : tr("All settings are already at their default values"));
         appImagesBox->setTitle(tr("AppImages"));
         autoDeleteAppImgSrcCheck->setText(tr("Always delete original .AppImage after installing or updating"));
         autoDeleteAppImgSrcHint->setText(
@@ -2248,6 +2301,15 @@ void MainWindow::onSettings()
         rescanAll(keepId, false);
     });
 
+    auto updateResetDefaultsBtnState = [this, resetSettingsBtn]() {
+        const bool hasCustom = hasNonDefaultPreferences();
+        resetSettingsBtn->setEnabled(hasCustom);
+        resetSettingsBtn->setToolTip(
+            hasCustom
+                ? tr("Restore all Nexoid settings to their default values")
+                : tr("All settings are already at their default values"));
+    };
+
     auto applyIntervalFromUi = [&]() {
         const bool mins = intervalUnitCombo->currentData().toString() == QLatin1String("min");
         m_autoRefreshIntervalSec = mins
@@ -2255,6 +2317,7 @@ void MainWindow::onSettings()
             : qBound(5, intervalSpin->value(), 3600);
         updateAutoRefreshTimer();
         savePreferences();
+        updateResetDefaultsBtnState();
     };
 
     connect(autoRefreshCheck, &QCheckBox::toggled, &dialog, [&](bool checked) {
@@ -2262,6 +2325,7 @@ void MainWindow::onSettings()
         syncIntervalEnabled(checked);
         updateAutoRefreshTimer();
         savePreferences();
+        updateResetDefaultsBtnState();
     });
 
     connect(intervalSpin, &QSpinBox::valueChanged, &dialog, [&](int) {
@@ -2285,50 +2349,100 @@ void MainWindow::onSettings()
         applyIntervalFromUi();
     });
 
-    connect(showTerminalCheck, &QCheckBox::toggled, &dialog, [this](bool checked) {
+    connect(showTerminalCheck, &QCheckBox::toggled, &dialog, [this, updateResetDefaultsBtnState](bool checked) {
         m_showTerminalApps = checked;
         syncOriginFilterOptions();
         rebuildAppList();
         savePreferences();
+        updateResetDefaultsBtnState();
     });
 
-    connect(hideDevLibCheck, &QCheckBox::toggled, &dialog, [this](bool checked) {
+    connect(hideDevLibCheck, &QCheckBox::toggled, &dialog, [this, updateResetDefaultsBtnState](bool checked) {
         applyHideDevLibFilter(checked);
+        updateResetDefaultsBtnState();
     });
 
-    connect(hideRunitTemplatesCheck, &QCheckBox::toggled, &dialog, [this](bool checked) {
+    connect(hideRunitTemplatesCheck, &QCheckBox::toggled, &dialog, [this, updateResetDefaultsBtnState](bool checked) {
         m_hideRunitTemplates = checked;
         if (m_servicesPanel) {
             m_servicesPanel->setHideTemplates(checked);
         }
         savePreferences();
+        updateResetDefaultsBtnState();
     });
 
-    connect(muteUiSoundsCheck, &QCheckBox::toggled, &dialog, [this](bool checked) {
+    connect(muteUiSoundsCheck, &QCheckBox::toggled, &dialog, [this, updateResetDefaultsBtnState](bool checked) {
         m_muteUiSounds = checked;
         UiSound::setMuted(checked);
         savePreferences();
+        updateResetDefaultsBtnState();
         appendStructuredLog(LogLevel::Info,
                             QStringLiteral("SYSTEM"),
                             checked ? tr("Internal UI sounds muted.") : tr("Internal UI sounds enabled."));
     });
 
-    connect(autoDeleteAppImgSrcCheck, &QCheckBox::toggled, &dialog, [this](bool checked) {
-        m_deleteAppImageSourceByDefault = checked;
-        savePreferences();
+    connect(resetSettingsBtn, &QPushButton::clicked, &dialog, [&]() {
+        if (!confirmResetSettingsDefaultsDialog(&dialog)) {
+            return;
+        }
+        resetPreferencesToDefaults();
+
+        const QSignalBlocker b1(autoRefreshCheck);
+        const QSignalBlocker b2(intervalSpin);
+        const QSignalBlocker b3(intervalUnitCombo);
+        const QSignalBlocker b4(showTerminalCheck);
+        const QSignalBlocker b5(hideDevLibCheck);
+        const QSignalBlocker b6(hideRunitTemplatesCheck);
+        const QSignalBlocker b7(muteUiSoundsCheck);
+        const QSignalBlocker b8(autoDeleteAppImgSrcCheck);
+        const QSignalBlocker b9(autoTranslateAppImgCheck);
+        const QSignalBlocker b10(alwaysPermCheck);
+        const QSignalBlocker b11(autoUpdateCheck);
+        const QSignalBlocker b12(skipConfirmCheck);
+        const QSignalBlocker b13(dangerSysCheck);
+        const QSignalBlocker b14(disableXbpsSecCheck);
+        const QSignalBlocker b15(allowProtectedSvcCheck);
+
+        autoRefreshCheck->setChecked(m_autoRefreshEnabled);
+        intervalUnitCombo->setCurrentIndex(1); // Minutes (default 60s = 1 min)
+        intervalSpin->setRange(1, 60);
+        intervalSpin->setSingleStep(1);
+        intervalSpin->setValue(1);
+        syncIntervalEnabled(m_autoRefreshEnabled);
+        showTerminalCheck->setChecked(m_showTerminalApps);
+        hideDevLibCheck->setChecked(m_hideDevLibPackages);
+        hideRunitTemplatesCheck->setChecked(m_hideRunitTemplates);
+        muteUiSoundsCheck->setChecked(m_muteUiSounds);
+        autoDeleteAppImgSrcCheck->setChecked(m_deleteAppImageSourceByDefault);
+        autoTranslateAppImgCheck->setChecked(m_autoTranslateAppImages);
+        alwaysPermCheck->setChecked(m_alwaysPermanentDelete);
+        autoUpdateCheck->setChecked(m_autoCheckUpdates);
+        skipConfirmCheck->setChecked(m_skipConfirmDialogs);
+        dangerSysCheck->setChecked(m_includeDangerousSystem);
+        disableXbpsSecCheck->setChecked(!m_xbpsSecurityAuditEnabled);
+        allowProtectedSvcCheck->setChecked(m_allowProtectedRunitServices);
+        updateResetDefaultsBtnState();
     });
 
-    connect(autoTranslateAppImgCheck, &QCheckBox::toggled, &dialog, [this](bool checked) {
+    connect(autoDeleteAppImgSrcCheck, &QCheckBox::toggled, &dialog, [this, updateResetDefaultsBtnState](bool checked) {
+        m_deleteAppImageSourceByDefault = checked;
+        savePreferences();
+        updateResetDefaultsBtnState();
+    });
+
+    connect(autoTranslateAppImgCheck, &QCheckBox::toggled, &dialog, [this, updateResetDefaultsBtnState](bool checked) {
         m_autoTranslateAppImages = checked;
         savePreferences();
+        updateResetDefaultsBtnState();
         if (checked) {
             backfillMissingAppImageTranslations();
         }
     });
 
-    connect(autoUpdateCheck, &QCheckBox::toggled, &dialog, [this](bool checked) {
+    connect(autoUpdateCheck, &QCheckBox::toggled, &dialog, [this, updateResetDefaultsBtnState](bool checked) {
         m_autoCheckUpdates = checked;
         savePreferences();
+        updateResetDefaultsBtnState();
     });
 
     auto pendingUpdaterToOpen = std::make_shared<ReleaseUpdateInfo>();
@@ -2441,20 +2555,21 @@ void MainWindow::onSettings()
                         },
                         Qt::QueuedConnection);
                 });
-                connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+                trackWorkerThread(worker);
                 worker->start();
             });
 
-    connect(alwaysPermCheck, &QCheckBox::toggled, &dialog, [this](bool checked) {
+    connect(alwaysPermCheck, &QCheckBox::toggled, &dialog, [this, updateResetDefaultsBtnState](bool checked) {
         m_alwaysPermanentDelete = checked;
         if (!checked) {
             onPermanentDeleteToggled(false);
         }
         syncPermanentDeleteLock();
         savePreferences();
+        updateResetDefaultsBtnState();
     });
 
-    connect(skipConfirmCheck, &QCheckBox::toggled, &dialog, [this, &dialog, skipConfirmCheck](bool checked) {
+    connect(skipConfirmCheck, &QCheckBox::toggled, &dialog, [this, &dialog, skipConfirmCheck, updateResetDefaultsBtnState](bool checked) {
         if (checked
             && !confirmDangerZoneToggle(
                 &dialog,
@@ -2475,9 +2590,10 @@ void MainWindow::onSettings()
             m_servicesPanel->setSkipConfirmDialogs(checked);
         }
         savePreferences();
+        updateResetDefaultsBtnState();
     });
 
-    connect(dangerSysCheck, &QCheckBox::toggled, &dialog, [this, &dialog, dangerSysCheck](bool checked) {
+    connect(dangerSysCheck, &QCheckBox::toggled, &dialog, [this, &dialog, dangerSysCheck, updateResetDefaultsBtnState](bool checked) {
         if (checked
             && !confirmDangerZoneToggle(
                 &dialog,
@@ -2499,6 +2615,7 @@ void MainWindow::onSettings()
         }
         syncOriginFilterOptions();
         savePreferences();
+        updateResetDefaultsBtnState();
         const QString keepId = currentApp() ? currentApp()->desktopId : QString();
         rescanAll(keepId, false);
     });
@@ -2506,7 +2623,7 @@ void MainWindow::onSettings()
     connect(disableXbpsSecCheck,
             &QCheckBox::toggled,
             &dialog,
-            [this, &dialog, disableXbpsSecCheck](bool checked) {
+            [this, &dialog, disableXbpsSecCheck, updateResetDefaultsBtnState](bool checked) {
                 if (checked
                     && !confirmDangerZoneToggle(
                         &dialog,
@@ -2524,6 +2641,7 @@ void MainWindow::onSettings()
                 }
                 m_xbpsSecurityAuditEnabled = !checked;
                 savePreferences();
+                updateResetDefaultsBtnState();
                 appendStructuredLog(
                     checked ? LogLevel::Warning : LogLevel::Info,
                     QStringLiteral("XBPS"),
@@ -2534,7 +2652,7 @@ void MainWindow::onSettings()
     connect(allowProtectedSvcCheck,
             &QCheckBox::toggled,
             &dialog,
-            [this, &dialog, allowProtectedSvcCheck](bool checked) {
+            [this, &dialog, allowProtectedSvcCheck, updateResetDefaultsBtnState](bool checked) {
                 if (checked
                     && !confirmDangerZoneToggle(
                         &dialog,
@@ -2555,6 +2673,7 @@ void MainWindow::onSettings()
                     m_servicesPanel->setAllowProtectedServices(checked);
                 }
                 savePreferences();
+                updateResetDefaultsBtnState();
                 appendStructuredLog(
                     checked ? LogLevel::Warning : LogLevel::Info,
                     QStringLiteral("SERVICES"),
@@ -2573,6 +2692,76 @@ void MainWindow::onSettings()
     if (pendingUpdaterToOpen->ok && pendingUpdaterToOpen->updateAvailable) {
         showUpdateDialog(*pendingUpdaterToOpen);
     }
+}
+
+bool MainWindow::confirmResetSettingsDefaultsDialog(QWidget *parent) const
+{
+    ConfirmDialog dlg(parent ? parent : const_cast<MainWindow *>(this));
+    dlg.setWindowTitle(tr("Reset Settings to Defaults"));
+    dlg.setWindowIcon(windowIcon());
+    UiSound::play(UiSound::Cue::Question);
+
+    QFont titleFont = dlg.font();
+    titleFont.setBold(true);
+    titleFont.setPointSizeF(titleFont.pointSizeF() + 1.5);
+
+    int dialogWidth = 0;
+    auto *layout = setupConfirmDialog(dlg, dialogWidth, 540);
+    const int contentW = confirmDialogContentWidth(dialogWidth);
+    const int headerTextW = contentW - 50;
+
+    auto *hdrRow = new QHBoxLayout();
+    hdrRow->setContentsMargins(0, 0, 0, 0);
+    hdrRow->setSpacing(10);
+    hdrRow->addWidget(
+        makeDialogHeaderIcon(&dlg, QStringLiteral("dialog-question"), dlg.devicePixelRatioF()),
+        0,
+        Qt::AlignLeft | Qt::AlignTop);
+
+    auto *hdrCol = new QVBoxLayout();
+    hdrCol->setContentsMargins(0, 0, 0, 0);
+    hdrCol->setSpacing(5);
+
+    auto *title = new QLabel(tr("Reset Nexoid settings to defaults?"), &dlg);
+    title->setFont(titleFont);
+    title->setStyleSheet(QStringLiteral("color: %1; background: transparent;").arg(m_infoColor.name()));
+    fixWrappedLabelHeight(title, headerTextW);
+    hdrCol->addWidget(title, 0, Qt::AlignLeft);
+
+    auto *body = new QLabel(
+        tr("All preferences in Settings (auto-refresh, app & package filters, UI sounds, AppImage behavior, deletion options, automatic updates, and Danger Zone toggles) will be restored to their default values.\n\nYour interface language, window layout, installed AppImages, XBPS history, Maintenance exclusions, and backups will not be touched."),
+        &dlg);
+    applyMutedPalette(body);
+    fixWrappedLabelHeight(body, headerTextW);
+    hdrCol->addWidget(body, 0, Qt::AlignLeft);
+
+    hdrRow->addLayout(hdrCol);
+    hdrRow->addStretch(1);
+    layout->addLayout(hdrRow);
+
+    auto *btnRow = new QHBoxLayout();
+    btnRow->setContentsMargins(0, 4, 0, 0);
+    btnRow->setSpacing(8);
+    btnRow->addStretch(1);
+
+    auto *cancelBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("dialog-cancel")), tr("Cancel"), &dlg);
+    cancelBtn->setIconSize(QSize(16, 16));
+    cancelBtn->setMinimumHeight(30);
+    cancelBtn->setDefault(true);
+
+    auto *resetBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-undo")), tr("Reset Defaults"), &dlg);
+    resetBtn->setIconSize(QSize(16, 16));
+    resetBtn->setMinimumHeight(30);
+
+    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(resetBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+
+    btnRow->addWidget(cancelBtn);
+    btnRow->addWidget(resetBtn);
+    pinConfirmDialogButtons(dlg, btnRow);
+
+    fitDialogToContent(dlg, dialogWidth);
+    return dlg.exec() == QDialog::Accepted;
 }
 
 bool MainWindow::confirmFactoryResetNexoidDialog(QWidget *parent,
@@ -2990,6 +3179,12 @@ bool MainWindow::performFactoryResetNexoid(QWidget *parent)
                     true);
         return false;
     }
+    if (m_xbpsActionBusy || m_uninstallBusy || m_appImageActionBusy || m_kdeRefreshBusy || m_updateApplyBusy) {
+        showMessage(KMessageWidget::Warning,
+                    tr("Wait for the active Nexoid operation to finish before performing a factory reset."),
+                    true);
+        return false;
+    }
 
     const QVector<NexoidResetTarget> targets = ResetEngine::collectNexoidFactoryResetTargets();
 
@@ -3074,6 +3269,7 @@ bool MainWindow::performFactoryResetNexoid(QWidget *parent)
     }
 
     // Stop active background workers before deleting data files
+    stopRescanWorker();
     stopSizeWorker();
     stopXbpsCatalogWorker();
     if (m_servicesPanel) {

@@ -3,12 +3,14 @@
 #include "appimagemanager.h"
 #include "apppathresolver.h"
 
+#include <QByteArray>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStandardPaths>
 #include <unistd.h>
 
@@ -149,7 +151,9 @@ bool ResetEngine::validatePathForDeletion(const QString &path,
             QStringLiteral(".config/plasma-org.kde.plasma.desktop-appletsrc"),
         };
         for (const QString &bad : protectedSystemRel) {
-            if (relFromHome == bad) {
+            if (relFromHome == bad
+                || ((bad == QLatin1String(".ssh") || bad == QLatin1String(".gnupg"))
+                    && relFromHome.startsWith(bad + QLatin1Char('/')))) {
                 return fail(QStringLiteral("Protected directory or system file cannot be deleted: ~/%1").arg(bad));
             }
         }
@@ -198,9 +202,9 @@ bool ResetEngine::createBackupArchive(const DesktopAppInfo &app,
         const QString parentCanonical = QFileInfo(fi.absolutePath()).canonicalFilePath();
         const QString fullResolved = QDir::cleanPath(parentCanonical + QLatin1Char('/') + fi.fileName());
         if (fullResolved.startsWith(homePrefix)) {
-            homeRelPaths.append(fullResolved.mid(homePrefix.size()));
+            homeRelPaths.append(QStringLiteral("./") + fullResolved.mid(homePrefix.size()));
         } else if (!canonicalAppRoot.isEmpty() && fullResolved.startsWith(appRootPrefix)) {
-            appImgRelPaths.append(fullResolved.mid(appRootPrefix.size()));
+            appImgRelPaths.append(QStringLiteral("./") + fullResolved.mid(appRootPrefix.size()));
         }
     }
 
@@ -279,8 +283,12 @@ ResetReport ResetEngine::execute(const DesktopAppInfo &app,
     // checked both config/discord [Data] and config/discord/Cache [Cache], delete only
     // the parent so children aren't double-counted or reported as missing).
     QVector<AppDataPath> effectiveItems;
+    QSet<QString> seenEffective;
     for (const AppDataPath &candidate : validItems) {
         const QString candClean = QDir::cleanPath(candidate.path);
+        if (seenEffective.contains(candClean)) {
+            continue;
+        }
         bool coveredBySelectedParent = false;
         for (const AppDataPath &other : validItems) {
             const QString otherClean = QDir::cleanPath(other.path);
@@ -291,6 +299,7 @@ ResetReport ResetEngine::execute(const DesktopAppInfo &app,
             }
         }
         if (!coveredBySelectedParent) {
+            seenEffective.insert(candClean);
             effectiveItems.append(candidate);
         }
     }
@@ -495,7 +504,7 @@ QVector<NexoidResetTarget> ResetEngine::collectNexoidFactoryResetTargets(
     // 6. All installed AppImages & isolated data under /nexoidappimg
     if (!appImgRoot.isEmpty() && appImgRoot != QLatin1String("/") && appImgRoot != home) {
         const QFileInfo rootFi(appImgRoot);
-        if (rootFi.exists() && rootFi.isDir()) {
+        if (rootFi.exists() && rootFi.isDir() && !rootFi.isSymLink()) {
             const int appCount = AppImageManager(appImgRoot, home).listInstalled().size();
             const QString label = appCount > 0
                 ? QCoreApplication::translate("ResetEngine", "Installed AppImages & data (%1 app(s))").arg(appCount)
@@ -536,7 +545,11 @@ NexoidFactoryResetReport ResetEngine::executeNexoidFactoryReset(
             QStringLiteral("/sys"),
         };
         const QString c = QDir::cleanPath(p);
-        return c.isEmpty() || forbidden.contains(c) || c == QDir::cleanPath(QDir::homePath());
+        const QString canon = QFileInfo(c).canonicalFilePath();
+        const QString canonHome = QFileInfo(QDir::homePath()).canonicalFilePath();
+        return c.isEmpty() || forbidden.contains(c) || (!canon.isEmpty() && forbidden.contains(canon))
+            || c == QDir::cleanPath(QDir::homePath())
+            || (!canon.isEmpty() && !canonHome.isEmpty() && canon == QDir::cleanPath(canonHome));
     };
 
     for (const NexoidResetTarget &t : targets) {
@@ -567,7 +580,7 @@ NexoidFactoryResetReport ResetEngine::executeNexoidFactoryReset(
                 } else {
                     args << QStringLiteral("-n");
                 }
-                args << QStringLiteral("rm") << QStringLiteral("-rf") << QStringLiteral("--") << cleaned;
+                args << QStringLiteral("--") << QStringLiteral("/bin/rm") << QStringLiteral("-rf") << QStringLiteral("--") << cleaned;
                 proc.start(sudoPath, args);
                 if (!proc.waitForStarted(5000)) {
                     errMsg = QStringLiteral("Could not launch sudo to remove %1").arg(cleaned);

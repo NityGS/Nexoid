@@ -28,6 +28,7 @@
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPen>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QScreen>
@@ -576,12 +577,8 @@ void RunitServicesPanel::stopWorkers()
         }
     }
     m_activeThreads.clear();
-    if (m_workerThread && m_workerThread->isRunning()) {
-        m_workerThread->wait(2000);
-    }
-    if (m_logThread && m_logThread->isRunning()) {
-        m_logThread->wait(1500);
-    }
+    m_workerThread = nullptr;
+    m_logThread = nullptr;
 }
 
 void RunitServicesPanel::resizeEvent(QResizeEvent *event)
@@ -1403,11 +1400,11 @@ void RunitServicesPanel::populateTree(const QString &preserveName)
         }
 
         if (!query.isEmpty()) {
-            const bool match = s.name.toLower().contains(query)
-                || s.ownerPackage.toLower().contains(query)
-                || s.description.toLower().contains(query)
-                || s.execCommand.toLower().contains(query)
-                || s.aliasTarget.toLower().contains(query);
+            const bool match = s.name.contains(query, Qt::CaseInsensitive)
+                || s.ownerPackage.contains(query, Qt::CaseInsensitive)
+                || s.description.contains(query, Qt::CaseInsensitive)
+                || s.execCommand.contains(query, Qt::CaseInsensitive)
+                || s.aliasTarget.contains(query, Qt::CaseInsensitive);
             if (!match) {
                 continue;
             }
@@ -1658,7 +1655,7 @@ void RunitServicesPanel::updateActionButtons()
         m_disableBtn->setText(broken ? tr("Remove Link") : tr("Disable"));
     }
     if (m_reloadBtn) {
-        m_reloadBtn->setEnabled(enabled && running);
+        m_reloadBtn->setEnabled(enabled && running && !blockProtectedStop);
     }
     if (m_toggleDownBtn) {
         const bool canToggleDown = ok && !broken && !svc->isAlias && svc->hasRunScript
@@ -1990,7 +1987,7 @@ void RunitServicesPanel::loadLogsForCurrentService(bool withSudo)
 
     const RunitServiceEngine engineCopy = m_engine;
     QPointer<RunitServicesPanel> guard(this);
-    QThread *worker = QThread::create([guard, engineCopy, gen, svcCopy, password]() mutable {
+    QThread *worker = QThread::create([guard, engineCopy, gen, svcCopy, password = std::move(password)]() mutable {
         const RunitLogResult res = engineCopy.readServiceLogs(svcCopy, 300, password);
         password.fill(QLatin1Char('\0'));
         if (!guard) {
@@ -2024,7 +2021,7 @@ void RunitServicesPanel::renderServiceLogs()
     if (!m_logView) {
         return;
     }
-    const QString query = m_logFilterEdit ? m_logFilterEdit->text().trimmed().toLower() : QString();
+    const QString query = m_logFilterEdit ? m_logFilterEdit->text().trimmed() : QString();
 
     if (m_logSudoBtn) {
         QFont f = m_logSudoBtn->font();
@@ -2051,7 +2048,7 @@ void RunitServicesPanel::renderServiceLogs()
     QStringList filtered;
     filtered.reserve(m_currentLogLines.size());
     for (const QString &ln : m_currentLogLines) {
-        if (query.isEmpty() || ln.toLower().contains(query)) {
+        if (query.isEmpty() || ln.contains(query, Qt::CaseInsensitive)) {
             filtered.append(ln);
         }
     }
@@ -2091,6 +2088,7 @@ bool RunitServicesPanel::confirmActionDialog(RunitAction action,
     QDialog dialog(window() ? window() : this);
     configureFixedDialogChromeSvc(dialog);
     dialog.setModal(true);
+    dialog.setWindowIcon(window() ? window()->windowIcon() : windowIcon());
     dialog.setWindowTitle(tr("%1 Service — %2").arg(RunitServiceEngine::actionDisplayName(action), svc.name));
 
     const bool dark = palette().color(QPalette::Window).lightness() < 128;
@@ -2246,7 +2244,8 @@ void RunitServicesPanel::runServiceAction(RunitAction action)
     if (svc.isProtected
         && !m_allowProtectedServices
         && (action == RunitAction::Stop || action == RunitAction::Disable
-            || action == RunitAction::Restart || action == RunitAction::SetDownFlag)) {
+            || action == RunitAction::Restart || action == RunitAction::Reload
+            || action == RunitAction::SetDownFlag)) {
         UiSound::play(UiSound::Cue::Warning);
         emit statusBannerRequested(
             KMessageWidget::Warning,
@@ -2281,7 +2280,7 @@ void RunitServicesPanel::runServiceAction(RunitAction action)
 
     const RunitServiceEngine engineCopy = m_engine;
     QPointer<RunitServicesPanel> guard(this);
-    QThread *worker = QThread::create([guard, engineCopy, gen, action, svc, password, enabledList]() mutable {
+    QThread *worker = QThread::create([guard, engineCopy, gen, action, svc, password = std::move(password), enabledList]() mutable {
         const RunitActionResult actRes = engineCopy.executeAction(action, svc.name, password, enabledList);
         password.fill(QLatin1Char('\0'));
         if (!guard) {
@@ -2356,7 +2355,7 @@ void RunitServicesPanel::onVerifySvStatusClicked()
 
     const RunitServiceEngine engineCopy = m_engine;
     QPointer<RunitServicesPanel> guard(this);
-    QThread *worker = QThread::create([guard, engineCopy, gen, enabled, password]() mutable {
+    QThread *worker = QThread::create([guard, engineCopy, gen, enabled, password = std::move(password)]() mutable {
         const RunitActionResult res = engineCopy.queryLiveSvStatus(enabled, password);
         password.fill(QLatin1Char('\0'));
         if (!guard) {
@@ -2436,10 +2435,10 @@ void RunitServicesPanel::onContextMenuRequested(const QPoint &pos)
     aRestart->setEnabled(!m_busy && enabled && !blockProtected);
 
     QAction *aReload = menu.addAction(QIcon::fromTheme(QStringLiteral("view-refresh")), tr("Reload (HUP)"), this, &RunitServicesPanel::onReloadClicked);
-    aReload->setEnabled(!m_busy && enabled && running);
+    aReload->setEnabled(!m_busy && enabled && running && !blockProtected);
 
     QAction *aStop = menu.addAction(QIcon::fromTheme(QStringLiteral("media-playback-stop")), tr("Stop"), this, &RunitServicesPanel::onStopClicked);
-    aStop->setEnabled(!m_busy && enabled && !blockProtected);
+    aStop->setEnabled(!m_busy && enabled && (running || svc->runState == RunitRunState::Unknown) && !blockProtected);
 
     menu.addSeparator();
 

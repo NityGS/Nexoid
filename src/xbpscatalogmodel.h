@@ -92,6 +92,7 @@ signals:
 private:
     QColor repoColor(const QString &repoLabel) const;
     void rebuildProtectedFlags();
+    void recomputeNexoidInstalledCount();
 
     PaletteColors m_colors;
     QIcon m_pkgIcon;
@@ -99,6 +100,7 @@ private:
     QFont m_boldFont;
     QVector<XbpsPackageEntry> m_packages;
     QVector<quint8> m_protectedFlags;
+    int m_nexoidInstalledCount = 0;
     QSet<QString> m_checkedNames;
     QSet<QString> m_autoDepNames;
     QSet<QString> m_removeCheckedNames;

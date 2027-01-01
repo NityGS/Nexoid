@@ -7,6 +7,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <QtGlobal>
 
 #include <atomic>
 #include <functional>
@@ -185,9 +186,9 @@ private:
     QSet<QString> m_completedDownloads;
     int m_expectedDownloadCount = 0;
     int m_expectedInstallCount = 0;
-    QSet<QString> m_unpackedPkgs;
-    QSet<QString> m_configuredPkgs;
-    QSet<QString> m_finishedPkgs;
+    int m_summaryInstallAccum = 0;
+    bool m_inInstallPhase = false;
+    QHash<QString, int> m_installStageByPkg; // 1=unpacked, 2=configuring, 3=finished
     int m_lastPercent = 0;
     XbpsProgressStage m_stage = XbpsProgressStage::Preparing;
 };

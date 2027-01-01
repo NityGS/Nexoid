@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-/tmp/nexoid-appimage/build}"
 if [ -z "${VERSION:-}" ]; then
     VERSION="$(sed -n 's/^project(Nexoid VERSION \([0-9.]*\).*/\1/p' "$ROOT_DIR/CMakeLists.txt")"
-    VERSION="${VERSION:-1.0.0}"
+    VERSION="${VERSION:-1.1.0}"
 fi
 OUT_DIR="${OUT_DIR:-/tmp/nexoid-appimage/out}"
 WORK_DIR="${WORK_DIR:-/tmp/nexoid-appimage/work}"
@@ -100,7 +100,7 @@ for theme in breeze-dark breeze; do
                  "$WORK_DIR/AppDir/usr/share/icons/$theme/categories/22" \
                  "$WORK_DIR/AppDir/usr/share/icons/$theme/preferences/22"
         cp -L "/usr/share/icons/$theme/index.theme" "$WORK_DIR/AppDir/usr/share/icons/$theme/"
-        for status_icon in dialog-question.svg dialog-warning.svg; do
+        for status_icon in dialog-question.svg dialog-warning.svg dialog-information.svg dialog-error.svg dialog-password.svg; do
             if [ -f "/usr/share/icons/$theme/status/64/$status_icon" ]; then
                 cp -L "/usr/share/icons/$theme/status/64/$status_icon" \
                       "$WORK_DIR/AppDir/usr/share/icons/$theme/status/64/"

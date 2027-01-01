@@ -6,6 +6,7 @@
 #include <QAbstractItemView>
 #include <QAction>
 #include <QApplication>
+#include <QBrush>
 #include <QButtonGroup>
 #include <QCheckBox>
 #include <QClipboard>
@@ -15,6 +16,7 @@
 #include <QEnterEvent>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontMetrics>
 #include <QFormLayout>
@@ -27,15 +29,19 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QList>
 #include <QLocale>
 #include <QMenu>
+#include <QMetaObject>
 #include <QPainter>
+#include <QPen>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QRegularExpression>
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSet>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QStackedWidget>
@@ -56,6 +62,7 @@
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+#include <QVariant>
 
 #include <KConfigGroup>
 
@@ -2444,7 +2451,7 @@ void MaintenancePanel::resetResults()
 
 void MaintenancePanel::onRunClicked()
 {
-    if (m_running) {
+    if (m_running || (m_workerThread && m_workerThread->isRunning())) {
         return;
     }
 
@@ -2481,8 +2488,7 @@ void MaintenancePanel::onRunClicked()
     opts.noSudo = noSudo;
     opts.showExcluded = MaintenanceEngine::modeSupportsShowExcluded(mode) && m_optShowExcluded->isChecked();
     opts.verbose = m_optVerbose->isChecked();
-    opts.sudoPassword = sudoPassword;
-    sudoPassword.fill(QChar::Null);
+    opts.sudoPassword = std::move(sudoPassword);
 
     m_activeMode = mode;
     m_lastRunHits.clear();
@@ -2507,16 +2513,19 @@ void MaintenancePanel::onRunClicked()
     setRunningUi(true);
 
     m_cancelFlag = std::make_shared<std::atomic_bool>(false);
+    m_promptWakeup = std::make_shared<PromptWakeup>();
     if (!m_dbLoaded) {
         m_db.load();
         m_dbLoaded = true;
         populateExclusionsTree();
     }
-    const MaintenanceDatabase dbSnapshot = m_db;
+    MaintenanceDatabase dbSnapshot = m_db;
+    dbSnapshot.detachAndPrecompile();
     const auto cancelCopy = m_cancelFlag;
+    const auto wakeupCopy = m_promptWakeup;
     QPointer<MaintenancePanel> guard(this);
 
-    m_workerThread = QThread::create([guard, opts, dbSnapshot, cancelCopy]() mutable {
+    QThread *worker = QThread::create([guard, opts = std::move(opts), dbSnapshot = std::move(dbSnapshot), cancelCopy, wakeupCopy]() mutable {
         MaintenanceCallbacks cb;
         cb.cancelFlag = cancelCopy;
 
@@ -2594,35 +2603,61 @@ void MaintenancePanel::onRunClicked()
                 },
                 Qt::QueuedConnection);
         };
-        cb.onConfirm = [guard, cancelCopy](const QString &question, bool defaultYes) -> bool {
+        cb.onConfirm = [guard, cancelCopy, wakeupCopy](const QString &question, bool defaultYes) -> bool {
             if (cancelCopy && cancelCopy->load(std::memory_order_relaxed)) {
                 return false;
             }
-            bool answer = false;
+            auto state = std::make_shared<std::pair<bool, bool>>(false, false); // {done, answer}
             QMetaObject::invokeMethod(
                 guard,
-                [guard, question, defaultYes, &answer]() {
-                    if (guard) {
-                        answer = guard->confirmPromptDialog(question, defaultYes);
+                [guard, question, defaultYes, state, cancelCopy, wakeupCopy]() {
+                    bool ans = false;
+                    if (guard && (!cancelCopy || !cancelCopy->load(std::memory_order_relaxed))) {
+                        ans = guard->confirmPromptDialog(question, defaultYes);
                     }
+                    {
+                        std::lock_guard<std::mutex> lk(wakeupCopy->mtx);
+                        state->second = ans;
+                        state->first = true;
+                    }
+                    wakeupCopy->cv.notify_all();
                 },
-                Qt::BlockingQueuedConnection);
-            return answer;
+                Qt::QueuedConnection);
+            std::unique_lock<std::mutex> lk(wakeupCopy->mtx);
+            wakeupCopy->cv.wait(lk, [&]() {
+                return state->first || (cancelCopy && cancelCopy->load(std::memory_order_relaxed));
+            });
+            return state->first ? state->second : false;
         };
-        cb.onSelectKernels = [guard, cancelCopy](const QVector<InstalledKernelInfo> &available) -> QVector<InstalledKernelInfo> {
+        cb.onSelectKernels = [guard, cancelCopy, wakeupCopy](const QVector<InstalledKernelInfo> &available) -> QVector<InstalledKernelInfo> {
             if (cancelCopy && cancelCopy->load(std::memory_order_relaxed)) {
                 return {};
             }
-            QVector<InstalledKernelInfo> chosen;
+            struct KernelPromptState {
+                bool done = false;
+                QVector<InstalledKernelInfo> chosen;
+            };
+            auto state = std::make_shared<KernelPromptState>();
             QMetaObject::invokeMethod(
                 guard,
-                [guard, available, &chosen]() {
-                    if (guard) {
-                        chosen = guard->selectKernelsForInitramfsDialog(available);
+                [guard, available, state, cancelCopy, wakeupCopy]() {
+                    QVector<InstalledKernelInfo> picked;
+                    if (guard && (!cancelCopy || !cancelCopy->load(std::memory_order_relaxed))) {
+                        picked = guard->selectKernelsForInitramfsDialog(available);
                     }
+                    {
+                        std::lock_guard<std::mutex> lk(wakeupCopy->mtx);
+                        state->chosen = std::move(picked);
+                        state->done = true;
+                    }
+                    wakeupCopy->cv.notify_all();
                 },
-                Qt::BlockingQueuedConnection);
-            return chosen;
+                Qt::QueuedConnection);
+            std::unique_lock<std::mutex> lk(wakeupCopy->mtx);
+            wakeupCopy->cv.wait(lk, [&]() {
+                return state->done || (cancelCopy && cancelCopy->load(std::memory_order_relaxed));
+            });
+            return state->done ? state->chosen : QVector<InstalledKernelInfo>{};
         };
 
         const MaintenanceSummary finalSummary = MaintenanceEngine::run(opts, dbSnapshot, cb);
@@ -2638,11 +2673,14 @@ void MaintenancePanel::onRunClicked()
             Qt::QueuedConnection);
     });
 
-    connect(m_workerThread, &QThread::finished, m_workerThread, &QObject::deleteLater);
-    connect(m_workerThread, &QThread::finished, this, [this]() {
-        m_workerThread = nullptr;
+    m_workerThread = worker;
+    connect(worker, &QThread::finished, worker, &QObject::deleteLater);
+    connect(worker, &QThread::finished, this, [this, worker]() {
+        if (m_workerThread == worker) {
+            m_workerThread = nullptr;
+        }
     });
-    m_workerThread->start();
+    worker->start();
 }
 
 void MaintenancePanel::onStopClicked()
@@ -2661,8 +2699,18 @@ void MaintenancePanel::stopIfRunning(bool force)
     if (m_cancelFlag) {
         m_cancelFlag->store(true, std::memory_order_relaxed);
     }
+    if (m_promptWakeup) {
+        {
+            std::lock_guard<std::mutex> lk(m_promptWakeup->mtx);
+        }
+        m_promptWakeup->cv.notify_all();
+    }
     if (m_stopButton) {
         m_stopButton->setEnabled(false);
+    }
+    if (force && m_emittedLoading) {
+        m_emittedLoading = false;
+        emit loadingStateChanged(false, QString());
     }
     if (!force && m_running) {
         emit statusBannerRequested(KMessageWidget::Information, tr("Stopping the running maintenance job…"), false);
@@ -3219,8 +3267,11 @@ QVector<int> MaintenancePanel::collectExcludableRowIndices(int selectedIdx) cons
     }
 
     if (row.kind == ResultRow::Entry) {
-        for (int i = 0; i < m_resultRows.size(); ++i) {
+        for (int i = selectedIdx + 1; i < m_resultRows.size(); ++i) {
             const ResultRow &r = m_resultRows[i];
+            if (r.kind == ResultRow::Section || r.kind == ResultRow::Entry) {
+                break;
+            }
             if (r.kind == ResultRow::Detail && r.parentEntryIdx == selectedIdx && r.excludable) {
                 indices.append(i);
             }
@@ -3231,28 +3282,37 @@ QVector<int> MaintenancePanel::collectExcludableRowIndices(int selectedIdx) cons
         return indices;
     }
 
-    // Section row: gather all excludable child findings (preferring individual Detail items
-    // inside collapsible groups over summary headers, plus standalone excludable entries).
-    for (int i = 0; i < m_resultRows.size(); ++i) {
+    // Section row: gather all excludable child findings in a single O(section size) pass
+    // (preferring individual Detail items inside collapsible groups over summary headers,
+    // plus standalone excludable entries).
+    int i = selectedIdx + 1;
+    while (i < m_resultRows.size() && m_resultRows[i].kind != ResultRow::Section) {
         const ResultRow &r = m_resultRows[i];
         if (r.parentSectionIdx != selectedIdx) {
+            ++i;
             continue;
         }
         if (r.kind == ResultRow::Entry) {
+            const int entryIdx = i;
             QVector<int> childDetails;
-            for (int j = 0; j < m_resultRows.size(); ++j) {
-                const ResultRow &d = m_resultRows[j];
-                if (d.kind == ResultRow::Detail && d.parentEntryIdx == i && d.excludable) {
-                    childDetails.append(j);
+            ++i;
+            while (i < m_resultRows.size() && m_resultRows[i].kind == ResultRow::Detail
+                   && m_resultRows[i].parentEntryIdx == entryIdx) {
+                if (m_resultRows[i].excludable) {
+                    childDetails.append(i);
                 }
+                ++i;
             }
             if (!childDetails.isEmpty()) {
                 indices.append(childDetails);
             } else if (r.excludable) {
+                indices.append(entryIdx);
+            }
+        } else {
+            if (r.kind == ResultRow::Detail && r.parentEntryIdx < 0 && r.excludable) {
                 indices.append(i);
             }
-        } else if (r.kind == ResultRow::Detail && r.parentEntryIdx < 0 && r.excludable) {
-            indices.append(i);
+            ++i;
         }
     }
     return indices;
@@ -3547,16 +3607,17 @@ void MaintenancePanel::rebuildResultsFromBaseline(const QString &recordNewRuleId
             continue;
         }
         RestoredBucket &bucket = restoredBySection[sf.section];
+        const int dec = qMax(1, sf.hitCount);
         if (sf.scope == ExclusionScope::Log) {
             if (sf.originalLevel == MaintenanceLevel::Crit) bucket.logCrit.append(sf);
             else bucket.logWarn.append(sf);
-            if (proj.excludedLogCount > 0) proj.excludedLogCount--;
+            proj.excludedLogCount = qMax(0, proj.excludedLogCount - dec);
         } else if (sf.scope == ExclusionScope::Xbps) {
             bucket.xbpsCrit.append(sf);
-            if (proj.excludedXbpsCount > 0) proj.excludedXbpsCount--;
+            proj.excludedXbpsCount = qMax(0, proj.excludedXbpsCount - dec);
         } else {
             bucket.checkItems.append(sf);
-            if (proj.excludedCheckCount > 0) proj.excludedCheckCount--;
+            proj.excludedCheckCount = qMax(0, proj.excludedCheckCount - dec);
         }
     }
 
@@ -4433,6 +4494,14 @@ void MaintenancePanel::onExclItemChanged(QTreeWidgetItem *item, int column)
         return;
     }
     const QString id = item->data(0, kExclIdRole).toString();
+    if (m_running) {
+        if (const MaintenanceExclusion *e = m_db.findById(id)) {
+            m_updatingExclTree = true;
+            item->setCheckState(0, e->enabled ? Qt::Checked : Qt::Unchecked);
+            m_updatingExclTree = false;
+        }
+        return;
+    }
     const bool enabled = (item->checkState(0) == Qt::Checked);
     if (m_db.setExclusionEnabled(id, enabled)) {
         if (const MaintenanceExclusion *e = m_db.findById(id)) {
@@ -4479,7 +4548,11 @@ void MaintenancePanel::onExclContextMenu(const QPoint &pos)
     }
 
     QAction *actToggle = menu.addAction(e->enabled ? tr("Disable Exclusion") : tr("Enable Exclusion"));
+    actToggle->setEnabled(!m_running);
     connect(actToggle, &QAction::triggered, this, [this, id = e->id, target = !e->enabled]() {
+        if (m_running) {
+            return;
+        }
         m_db.setExclusionEnabled(id, target);
         rebuildResultsFromBaseline();
         populateExclusionsTree(id);

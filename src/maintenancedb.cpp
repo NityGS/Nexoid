@@ -88,6 +88,24 @@ bool MaintenanceExclusion::isPatternValid(QString *errorOut) const
     return true;
 }
 
+void MaintenanceExclusion::precompileRegex() const
+{
+    if (matchType != ExclusionMatchType::Regex) {
+        return;
+    }
+    const QString pat = pattern.trimmed();
+    if (pat.isEmpty()) {
+        return;
+    }
+    if (m_cachedRegexPattern != pat) {
+        m_cachedRegex = QRegularExpression(pat, QRegularExpression::CaseInsensitiveOption);
+        if (m_cachedRegex.isValid()) {
+            m_cachedRegex.optimize();
+        }
+        m_cachedRegexPattern = pat;
+    }
+}
+
 bool MaintenanceExclusion::matches(const QString &text, ExclusionScope queryScope) const
 {
     if (!enabled || (scope != ExclusionScope::Any && scope != queryScope)) {
@@ -104,10 +122,7 @@ bool MaintenanceExclusion::matches(const QString &text, ExclusionScope queryScop
     case ExclusionMatchType::Exact:
         return text.trimmed().compare(pat, Qt::CaseInsensitive) == 0;
     case ExclusionMatchType::Regex: {
-        if (m_cachedRegexPattern != pat) {
-            m_cachedRegex = QRegularExpression(pat, QRegularExpression::CaseInsensitiveOption);
-            m_cachedRegexPattern = pat;
-        }
+        precompileRegex();
         return m_cachedRegex.isValid() && m_cachedRegex.match(text).hasMatch();
     }
     }
@@ -1173,10 +1188,25 @@ QString MaintenanceDatabase::addManualExclusion(const MaintenanceExclusion &item
     appendChange(QStringLiteral("added"),
                  entry.id,
                  QStringLiteral("[%1] %2 — %3").arg(scopeToKey(entry.scope), entry.label, entry.pattern));
-    if (!filePath.isEmpty()) {
-        save(filePath);
+    if (!filePath.isEmpty() && !save(filePath)) {
+        m_exclusions.removeFirst();
+        if (!m_changeLog.isEmpty() && m_changeLog.first().exclusionId == entry.id) {
+            m_changeLog.removeFirst();
+        }
+        if (errorOut) {
+            *errorOut = QStringLiteral("Could not save maintenance database to %1.").arg(filePath);
+        }
+        return {};
     }
     return entry.id;
+}
+
+void MaintenanceDatabase::detachAndPrecompile()
+{
+    m_exclusions.detach();
+    for (MaintenanceExclusion &e : m_exclusions) {
+        e.precompileRegex();
+    }
 }
 
 bool MaintenanceDatabase::updateExclusion(const MaintenanceExclusion &updated,

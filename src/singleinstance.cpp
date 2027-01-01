@@ -1,5 +1,6 @@
 #include "singleinstance.h"
 
+#include <QByteArray>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QLocalServer>
@@ -10,18 +11,26 @@
 
 namespace
 {
-bool notifyExistingInstance(const QString &serverName)
+enum class ProbeResult {
+    NotifiedExisting,
+    StaleOrMissing,
+    BusyTimeout,
+};
+
+ProbeResult notifyExistingInstance(const QString &serverName)
 {
     QLocalSocket socket;
     socket.connectToServer(serverName, QIODevice::WriteOnly);
     if (!socket.waitForConnected(250)) {
-        return false;
+        return (socket.error() == QLocalSocket::SocketTimeoutError)
+            ? ProbeResult::BusyTimeout
+            : ProbeResult::StaleOrMissing;
     }
     socket.write("ACTIVATE\n");
     socket.flush();
     socket.waitForBytesWritten(250);
     socket.disconnectFromServer();
-    return true;
+    return ProbeResult::NotifiedExisting;
 }
 } // namespace
 
@@ -57,7 +66,8 @@ bool SingleInstanceGuard::tryAcquire()
         return true;
     }
 
-    if (notifyExistingInstance(m_serverName)) {
+    const ProbeResult probe = notifyExistingInstance(m_serverName);
+    if (probe == ProbeResult::NotifiedExisting || probe == ProbeResult::BusyTimeout) {
         return false;
     }
 
@@ -74,7 +84,7 @@ bool SingleInstanceGuard::tryAcquire()
     }
 
     // Another instance may have won the race between probe and listen.
-    if (notifyExistingInstance(m_serverName)) {
+    if (notifyExistingInstance(m_serverName) == ProbeResult::NotifiedExisting) {
         return false;
     }
     return false;
@@ -106,11 +116,15 @@ void SingleInstanceGuard::handleIncomingConnection()
             continue;
         }
         connect(client, &QLocalSocket::disconnected, client, &QObject::deleteLater);
-        if (client->bytesAvailable() == 0) {
-            client->waitForReadyRead(250);
+        if (client->bytesAvailable() == 0 && client->state() == QLocalSocket::ConnectedState) {
+            client->waitForReadyRead(100);
         }
         client->readAll();
-        client->disconnectFromServer();
+        if (client->state() == QLocalSocket::UnconnectedState) {
+            client->deleteLater();
+        } else {
+            client->disconnectFromServer();
+        }
         emit activationRequested();
     }
 }

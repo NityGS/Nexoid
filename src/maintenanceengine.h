@@ -75,6 +75,7 @@ struct MaintenanceSuppressedFinding {
     QString rawText;
     ExclusionScope scope = ExclusionScope::Log;
     QString exclusionId;
+    int hitCount = 1;
 };
 
 struct MaintenanceProgressCounts {
@@ -186,8 +187,11 @@ public:
     static bool isWarnLogLine(const QString &normLine);
     static QString detectRootFsType(const QString &procMountsContent);
     static MaintenanceHostProfile probeHostProfile();
-    static QPair<qint64, int> removePathContents(const QString &dirPath, int minAgeDays, bool dryRun);
-    static qint64 directorySize(const QString &path);
+    static QPair<qint64, int> removePathContents(const QString &dirPath,
+                                                 int minAgeDays,
+                                                 bool dryRun,
+                                                 const std::atomic_bool *cancelFlag = nullptr);
+    static qint64 directorySize(const QString &path, const std::atomic_bool *cancelFlag = nullptr);
     static void rollbackSectionDelta(MaintenanceSummary &summary, const MaintenanceSectionDelta &delta);
 
     struct ExcludedLogItem {

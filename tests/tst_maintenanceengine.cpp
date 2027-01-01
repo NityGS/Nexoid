@@ -3,11 +3,14 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QTemporaryDir>
 #include <QtTest/QTest>
 
 #include <atomic>
 #include <memory>
+#include <thread>
+#include <vector>
 
 class TestMaintenanceEngine : public QObject
 {
@@ -35,6 +38,7 @@ private slots:
     void findSafeBrokenSymlinksOnlyScansSafeFolders();
     void parseTrimCapableMountsSkipsHddAndDeduplicatesBindMounts();
     void collectFirefoxFamilySqliteDbsSkipsRunningAndLocked();
+    void hardenEdgeCasesRootfsFstabRoStringAndConcurrentRegex();
 };
 
 void TestMaintenanceEngine::formatBytesFormatting()
@@ -754,6 +758,57 @@ void TestMaintenanceEngine::collectFirefoxFamilySqliteDbsSkipsRunningAndLocked()
         home, {QStringLiteral("firefox")}, {QStringLiteral("/usr/lib/firefox/firefox")}, &skipped);
     QCOMPARE(dbs, QStringList{cleanDb});
     QCOMPARE(skipped, QStringList{QStringLiteral("Firefox")});
+}
+
+void TestMaintenanceEngine::hardenEdgeCasesRootfsFstabRoStringAndConcurrentRegex()
+{
+    // 1. detectRootFsType skips leading rootfs / rootfs pseudo-entry
+    const QString initramfsMounts = QStringLiteral(
+        "rootfs / rootfs rw 0 0\n"
+        "/dev/nvme0n1p2 / btrfs rw,noatime 0 0\n");
+    QCOMPARE(MaintenanceEngine::detectRootFsType(initramfsMounts), QStringLiteral("btrfs"));
+
+    // 2. validateFstabContent handles octal \040 spaces in LABEL=
+    const QString fstab = QStringLiteral("LABEL=My\\040Data /mnt/data ext4 defaults 0 2\n");
+    const auto fstabRes = MaintenanceEngine::validateFstabContent(
+        fstab, {}, {}, {QStringLiteral("My\\x20Data")}, {}, [](const QString &) { return true; });
+    QCOMPARE(fstabRes.verifiedDeviceEntries, 1);
+    QVERIFY(fstabRes.issues.isEmpty());
+
+    // 3. parseTrimCapableMounts handles util-linux string "ro": "1"
+    const QString roStringJson = QStringLiteral(R"({
+        "blockdevices": [
+            {"name": "nvme0n1p1", "mountpoint": "/mnt/ro", "fstype": "ext4", "disc-max": 1000000, "ro": "1"},
+            {"name": "nvme0n1p2", "mountpoint": "/", "fstype": "btrfs", "disc-max": 1000000, "ro": "0"}
+        ]
+    })");
+    QCOMPARE(MaintenanceEngine::parseTrimCapableMounts(roStringJson), QStringList{QStringLiteral("/")});
+
+    // 4. Concurrent regex matching after detachAndPrecompile() is race-free
+    MaintenanceDatabase db;
+    MaintenanceExclusion rx;
+    rx.scope = ExclusionScope::Log;
+    rx.matchType = ExclusionMatchType::Regex;
+    rx.pattern = QStringLiteral("dummy-test-warning-[0-9]+");
+    rx.label = QStringLiteral("Concurrent Regex Test");
+    QVERIFY(!db.addManualExclusion(rx, QString()).isEmpty());
+    db.detachAndPrecompile();
+
+    std::atomic<int> hits{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&db, &hits]() {
+            for (int i = 0; i < 200; ++i) {
+                if (db.findMatchingExclusion(ExclusionScope::Log, QStringLiteral("dummy-test-warning-42")) != nullptr) {
+                    hits.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto &th : threads) {
+        th.join();
+    }
+    QCOMPARE(hits.load(), 800);
 }
 
 QTEST_MAIN(TestMaintenanceEngine)

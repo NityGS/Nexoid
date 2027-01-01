@@ -146,6 +146,8 @@ private:
     void loadSettings();
     void saveSettings();
     void savePreferences();
+    bool hasNonDefaultPreferences() const;
+    void resetPreferencesToDefaults();
     void applyLanguage(const QString &langCode, bool saveToConfig = true);
     void retranslateUi();
     void setupAutoRefreshTimer();
@@ -222,6 +224,7 @@ private:
                                  const QString &optionTitle,
                                  const QString &summary,
                                  const QStringList &riskBullets) const;
+    bool confirmResetSettingsDefaultsDialog(QWidget *parent) const;
     bool confirmFactoryResetNexoidDialog(QWidget *parent,
                                          const QVector<NexoidResetTarget> &targets,
                                          const QStringList &nexoidXbpsPackages,
@@ -320,6 +323,7 @@ private:
     bool m_uninstallBusy = false;
     bool m_xbpsActionBusy = false;
     bool m_appImageActionBusy = false;
+    bool m_appImageBackfillRunning = false;
     bool m_xbpsCatalogLoaded = false;
     bool m_xbpsCatalogLoading = false;
     bool m_xbpsProgressHiding = false;
@@ -327,15 +331,15 @@ private:
     quint64 m_xbpsProgressGeneration = 0;
 
     // Async rescan worker, size worker, XBPS catalog worker & periodic auto-refresh timer
-    QThread *m_rescanThread = nullptr;
+    QPointer<QThread> m_rescanThread;
     std::shared_ptr<std::atomic_bool> m_rescanCancel;
     quint64 m_rescanGeneration = 0;
-    QThread *m_sizeThread = nullptr;
+    QPointer<QThread> m_sizeThread;
     std::shared_ptr<std::atomic_bool> m_sizeCancel;
     quint64 m_scanGeneration = 0;
     QVector<QPointer<QThread>> m_trackedWorkers;
     QTimer *m_xbpsSearchTimer = nullptr;
-    QThread *m_xbpsCatalogThread = nullptr;
+    QPointer<QThread> m_xbpsCatalogThread;
     std::shared_ptr<std::atomic_bool> m_xbpsCatalogCancel;
     quint64 m_xbpsCatalogGeneration = 0;
     quint64 m_xbpsDetailsGeneration = 0;
@@ -481,7 +485,8 @@ private:
     QLabel *m_xbpsProgressMetaLabel = nullptr;
     QProgressBar *m_xbpsProgressBar = nullptr;
     QLabel *m_xbpsProgressPctLabel = nullptr;
-    QVariantAnimation *m_xbpsProgressAnim = nullptr;
+    QPointer<QVariantAnimation> m_xbpsProgressAnim;
+    QColor m_xbpsProgressLastAccent;
     QPushButton *m_xbpsClearButton = nullptr;
     QPushButton *m_xbpsCopyCmdButton = nullptr;
     QPushButton *m_xbpsHomepageButton = nullptr;

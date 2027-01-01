@@ -734,9 +734,9 @@ bool DesktopAppScanner::parseDesktopFile(const QString &filePath,
     } else if (defaultOrigin == AppOrigin::Flatpak || execInfo.isFlatpak || !flatpakField.isEmpty()) {
         info.origin = AppOrigin::Flatpak;
         info.flatpakIsSystem = !info.desktopFilePath.startsWith(QDir::homePath() + QLatin1Char('/'));
-        if (!flatpakField.isEmpty()) {
+        if (!flatpakField.isEmpty() && looksLikeFlatpakId(flatpakField)) {
             info.flatpakId = flatpakField;
-        } else if (!execInfo.flatpakId.isEmpty()) {
+        } else if (!execInfo.flatpakId.isEmpty() && looksLikeFlatpakId(execInfo.flatpakId)) {
             info.flatpakId = execInfo.flatpakId;
         } else if (looksLikeFlatpakId(desktopId)) {
             info.flatpakId = desktopId;
@@ -973,7 +973,8 @@ QVector<DesktopAppInfo> DesktopAppScanner::scan(
             DesktopAppInfo info;
             info.desktopId = QString::fromLatin1(spec.desktopId);
             info.name = QString::fromLatin1(spec.name);
-            info.comment = useEs ? QString::fromUtf8(spec.commentEs) : QString::fromUtf8(spec.commentEn);
+            info.comment = QString::fromUtf8(spec.commentEn);
+            info.commentEs = QString::fromUtf8(spec.commentEs);
             info.iconName = QString::fromLatin1(spec.icon);
             info.binaryName = QString::fromLatin1(spec.binary);
             info.resolvedBinaryPath = resolveExecutablePath(QString(), info.binaryName);

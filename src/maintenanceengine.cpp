@@ -3,6 +3,7 @@
 #include "apppathresolver.h"
 #include "kderefreshengine.h"
 
+#include <QByteArray>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -14,15 +15,18 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QList>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QSysInfo>
 #include <QThread>
+#include <QVariant>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <future>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -30,6 +34,7 @@
 #include <thread>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -193,7 +198,45 @@ struct UserProcessSnapshot {
     QStringList cmdlines;
 
     bool hasComm(const QString &comm) const { return !pidsByComm.value(comm).isEmpty(); }
+    QSet<QString> runningFlatpakIds;
 };
+
+// Native zero-subprocess detection of running Flatpak app IDs from XDG_RUNTIME_DIR/.flatpak/*/info
+QSet<QString> scanRunningFlatpakIds(uid_t uid)
+{
+    QSet<QString> ids;
+    QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (runtimeDir.isEmpty()) {
+        runtimeDir = QStringLiteral("/run/user/%1").arg(static_cast<qulonglong>(uid));
+    }
+    const QDir fpDir(runtimeDir + QStringLiteral("/.flatpak"));
+    if (!fpDir.exists()) {
+        return ids;
+    }
+    for (const QString &inst : fpDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        const QString infoPath = fpDir.filePath(inst) + QStringLiteral("/info");
+        QFile f(infoPath);
+        if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            continue;
+        }
+        bool inApplication = false;
+        while (!f.atEnd()) {
+            const QString line = QString::fromUtf8(f.readLine()).trimmed();
+            if (line.startsWith(QLatin1Char('[')) && line.endsWith(QLatin1Char(']'))) {
+                inApplication = (line == QLatin1String("[Application]"));
+                continue;
+            }
+            if (inApplication && line.startsWith(QLatin1String("name="))) {
+                const QString appId = line.mid(5).trimmed();
+                if (!appId.isEmpty()) {
+                    ids.insert(appId);
+                }
+                break;
+            }
+        }
+    }
+    return ids;
+}
 
 // Native zero-subprocess /proc scanner for the current user, replacing 8+ pgrep/ps forks.
 UserProcessSnapshot scanUserProcesses(uid_t uid)
@@ -209,7 +252,7 @@ UserProcessSnapshot scanUserProcesses(uid_t uid)
         }
         const QString base = QStringLiteral("/proc/") + name;
         struct stat st {};
-        if (::stat(base.toLocal8Bit().constData(), &st) != 0 || st.st_uid != uid) {
+        if (::stat(QFile::encodeName(base).constData(), &st) != 0 || st.st_uid != uid) {
             continue;
         }
         const QString comm = readTrimmedFile(base + QStringLiteral("/comm"));
@@ -224,6 +267,10 @@ UserProcessSnapshot scanUserProcesses(uid_t uid)
                 snap.cmdlines.append(QString::fromLocal8Bit(raw).trimmed());
             }
         }
+    }
+    snap.runningFlatpakIds = scanRunningFlatpakIds(uid);
+    for (const QString &fpId : std::as_const(snap.runningFlatpakIds)) {
+        snap.cmdlines.append(fpId);
     }
     return snap;
 }
@@ -244,6 +291,8 @@ struct RunContext {
     MaintenanceSummary summary;
     QString currentSection;
     bool sudoAvailable = false;
+    QString sudoPath;
+    QString stdbufPath;
     bool hasCachedUserProcs = false;
     UserProcessSnapshot cachedUserProcs = {};
     bool hasCachedXbpsList = false;
@@ -312,6 +361,13 @@ struct RunContext {
             cachedUserProcs = scanUserProcesses(::getuid());
             hasCachedUserProcs = true;
         }
+        return cachedUserProcs;
+    }
+
+    const UserProcessSnapshot &refreshUserProcesses()
+    {
+        cachedUserProcs = scanUserProcesses(::getuid());
+        hasCachedUserProcs = true;
         return cachedUserProcs;
     }
 
@@ -511,7 +567,8 @@ struct RunContext {
     CmdResult runCmd(const QString &program,
                      const QStringList &args,
                      bool useSudo = false,
-                     int timeoutMs = 30000)
+                     int timeoutMs = 30000,
+                     const QProcessEnvironment *customEnv = nullptr)
     {
         CmdResult res;
         if (isCanceled()) {
@@ -529,19 +586,21 @@ struct RunContext {
                 res.stdErr = QStringLiteral("sudo unavailable");
                 return res;
             }
-            const QString sudoPath = QStandardPaths::findExecutable(QStringLiteral("sudo"));
-            if (sudoPath.isEmpty()) {
+            const QString resolvedSudo = !sudoPath.isEmpty()
+                ? sudoPath
+                : QStandardPaths::findExecutable(QStringLiteral("sudo"));
+            if (resolvedSudo.isEmpty()) {
                 res.exitCode = 127;
                 res.notFound = true;
                 res.stdErr = QStringLiteral("sudo not found");
                 return res;
             }
-            actualProg = sudoPath;
+            actualProg = resolvedSudo;
             if (!opts.sudoPassword.isEmpty()) {
-                actualArgs = QStringList{QStringLiteral("-S"), QStringLiteral("-p"), QString(), program} + args;
+                actualArgs = QStringList{QStringLiteral("-S"), QStringLiteral("-p"), QString(), QStringLiteral("--"), program} + args;
                 writePassword = true;
             } else {
-                actualArgs = QStringList{QStringLiteral("-n"), program} + args;
+                actualArgs = QStringList{QStringLiteral("-n"), QStringLiteral("--"), program} + args;
             }
         } else if (!program.startsWith(QLatin1Char('/'))) {
             const QString resolved = QStandardPaths::findExecutable(program);
@@ -555,6 +614,9 @@ struct RunContext {
         }
 
         QProcess proc;
+        if (customEnv) {
+            proc.setProcessEnvironment(*customEnv);
+        }
         proc.start(actualProg, actualArgs);
         if (!proc.waitForStarted(5000)) {
             res.exitCode = 127;
@@ -622,10 +684,12 @@ struct RunContext {
         QStringList actualArgs = args;
         bool writePassword = false;
 
-        const QString stdbufPath = QStandardPaths::findExecutable(QStringLiteral("stdbuf"));
+        const QString resolvedStdbuf = !stdbufPath.isEmpty()
+            ? stdbufPath
+            : QStandardPaths::findExecutable(QStringLiteral("stdbuf"));
         QStringList innerCmd;
-        if (!stdbufPath.isEmpty()) {
-            innerCmd << stdbufPath << QStringLiteral("-oL") << program << args;
+        if (!resolvedStdbuf.isEmpty()) {
+            innerCmd << resolvedStdbuf << QStringLiteral("-oL") << program << args;
         } else {
             innerCmd << program << args;
         }
@@ -636,19 +700,21 @@ struct RunContext {
                 res.stdErr = QStringLiteral("sudo unavailable");
                 return res;
             }
-            const QString sudoPath = QStandardPaths::findExecutable(QStringLiteral("sudo"));
-            if (sudoPath.isEmpty()) {
+            const QString resolvedSudo = !sudoPath.isEmpty()
+                ? sudoPath
+                : QStandardPaths::findExecutable(QStringLiteral("sudo"));
+            if (resolvedSudo.isEmpty()) {
                 res.exitCode = 127;
                 res.notFound = true;
                 res.stdErr = QStringLiteral("sudo not found");
                 return res;
             }
-            actualProg = sudoPath;
+            actualProg = resolvedSudo;
             if (!opts.sudoPassword.isEmpty()) {
-                actualArgs = QStringList{QStringLiteral("-S"), QStringLiteral("-p"), QString()} + innerCmd;
+                actualArgs = QStringList{QStringLiteral("-S"), QStringLiteral("-p"), QString(), QStringLiteral("--")} + innerCmd;
                 writePassword = true;
             } else {
-                actualArgs = QStringList{QStringLiteral("-n")} + innerCmd;
+                actualArgs = QStringList{QStringLiteral("-n"), QStringLiteral("--")} + innerCmd;
             }
         } else {
             actualProg = innerCmd.first();
@@ -687,6 +753,7 @@ struct RunContext {
         QByteArray buf;
         QStringList collected;
 
+        constexpr int kMaxCollectedLines = 4000;
         auto emitRaw = [&](const QByteArray &rawBytes) {
             QString text = QString::fromUtf8(rawBytes);
             if (text.contains(QLatin1Char('\r'))) {
@@ -697,7 +764,9 @@ struct RunContext {
             if (clean.isEmpty()) {
                 return;
             }
-            collected.append(clean);
+            if (collected.size() < kMaxCollectedLines) {
+                collected.append(clean);
+            }
             if (onLine) {
                 onLine(clean);
             }
@@ -707,11 +776,14 @@ struct RunContext {
             const QByteArray chunk = proc.readAllStandardOutput();
             if (!chunk.isEmpty()) {
                 buf.append(chunk);
+                int offset = 0;
                 int nl = -1;
-                while ((nl = buf.indexOf('\n')) >= 0) {
-                    const QByteArray lineBytes = buf.left(nl);
-                    buf.remove(0, nl + 1);
-                    emitRaw(lineBytes);
+                while ((nl = buf.indexOf('\n', offset)) >= 0) {
+                    emitRaw(buf.mid(offset, nl - offset));
+                    offset = nl + 1;
+                }
+                if (offset > 0) {
+                    buf.remove(0, offset);
                 }
             }
         };
@@ -871,19 +943,24 @@ void checkKernelAndHardware(RunContext &ctx)
         if (vk.canceled) {
             return;
         }
-        QStringList oldKernels;
-        for (const QString &ln : vk.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-            const QString t = ln.trimmed();
-            if (!t.isEmpty()) {
-                oldKernels.append(t);
-            }
-        }
-        if (!oldKernels.isEmpty()) {
-            ctx.warn(QCoreApplication::translate("MaintenanceEngine", "%1 old kernel(s) pending cleanup: %2 (use Clean mode to remove)")
-                         .arg(oldKernels.size())
-                         .arg(oldKernels.join(QStringLiteral(", "))));
+        if (vk.exitCode != 0) {
+            ctx.warn(QCoreApplication::translate("MaintenanceEngine", "vkpurge list failed: %1")
+                         .arg(vk.stdErr.trimmed().isEmpty() ? QString::number(vk.exitCode) : vk.stdErr.trimmed()));
         } else {
-            ctx.ok(QCoreApplication::translate("MaintenanceEngine", "No old kernels pending in vkpurge"));
+            QStringList oldKernels;
+            for (const QString &ln : vk.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                const QString t = ln.trimmed();
+                if (!t.isEmpty()) {
+                    oldKernels.append(t);
+                }
+            }
+            if (!oldKernels.isEmpty()) {
+                ctx.warn(QCoreApplication::translate("MaintenanceEngine", "%1 old kernel(s) pending cleanup: %2 (use Clean mode to remove)")
+                             .arg(oldKernels.size())
+                             .arg(oldKernels.join(QStringLiteral(", "))));
+            } else {
+                ctx.ok(QCoreApplication::translate("MaintenanceEngine", "No old kernels pending in vkpurge"));
+            }
         }
     }
 
@@ -1081,27 +1158,34 @@ void checkServicesAndSecurity(RunContext &ctx)
     }
 
     if (ctx.canUseSudo()) {
-        QStringList svArgs = {QStringLiteral("status")};
-        for (const QString &s : entries) {
-            svArgs.append(svcDir.filePath(s));
-        }
-        const CmdResult sv = ctx.runCmd(QStringLiteral("sv"), svArgs, true);
-        if (sv.canceled) {
-            return;
-        }
-        QStringList downSvcs;
-        for (const QString &ln : sv.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-            const QString t = ln.trimmed();
-            if (!t.isEmpty() && !t.startsWith(QStringLiteral("run:"))) {
-                downSvcs.append(t);
-            }
-        }
-        if (!downSvcs.isEmpty()) {
-            for (const QString &d : downSvcs) {
-                ctx.crit(QCoreApplication::translate("MaintenanceEngine", "runit service not running: %1").arg(d));
-            }
+        if (entries.isEmpty()) {
+            ctx.info(QCoreApplication::translate("MaintenanceEngine", "No enabled runit services found in /var/service"));
         } else {
-            ctx.ok(QCoreApplication::translate("MaintenanceEngine", "All enabled runit services running (%1 active)").arg(present.size()));
+            QStringList svArgs = {QStringLiteral("status")};
+            for (const QString &s : entries) {
+                svArgs.append(svcDir.filePath(s));
+            }
+            const CmdResult sv = ctx.runCmd(QStringLiteral("sv"), svArgs, true);
+            if (sv.canceled) {
+                return;
+            }
+            QStringList downSvcs;
+            for (const QString &ln : sv.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                const QString t = ln.trimmed();
+                if (!t.isEmpty() && !t.startsWith(QStringLiteral("run:"))) {
+                    downSvcs.append(t);
+                }
+            }
+            if (!downSvcs.isEmpty()) {
+                for (const QString &d : downSvcs) {
+                    ctx.crit(QCoreApplication::translate("MaintenanceEngine", "runit service not running: %1").arg(d));
+                }
+            } else if (sv.exitCode != 0 && sv.stdOut.trimmed().isEmpty()) {
+                ctx.warn(QCoreApplication::translate("MaintenanceEngine", "Could not query runit service status via sv: %1")
+                             .arg(sv.stdErr.trimmed().isEmpty() ? QString::number(sv.exitCode) : sv.stdErr.trimmed()));
+            } else {
+                ctx.ok(QCoreApplication::translate("MaintenanceEngine", "All enabled runit services running (%1 active)").arg(present.size()));
+            }
         }
 
         // Adaptive firewall check
@@ -1256,7 +1340,10 @@ void checkDkmsGpuAndSession(RunContext &ctx, bool verboseGpu)
                 if (okT2 && t2 > 0 && t2 < 150000) {
                     junctionTempC = t2 / 1000;
                 }
-                const qint64 uWatts = readTrimmedFile(hmPath + QStringLiteral("/power1_average")).toLongLong(&okP);
+                qint64 uWatts = readTrimmedFile(hmPath + QStringLiteral("/power1_average")).toLongLong(&okP);
+                if (!okP || uWatts <= 0) {
+                    uWatts = readTrimmedFile(hmPath + QStringLiteral("/power1_input")).toLongLong(&okP);
+                }
                 if (okP && uWatts > 0) {
                     metrics << QStringLiteral("%1 W").arg(QString::number(static_cast<double>(uWatts) / 1000000.0, 'f', 1));
                 }
@@ -1284,10 +1371,14 @@ void checkDkmsGpuAndSession(RunContext &ctx, bool verboseGpu)
             if (!metrics.isEmpty()) {
                 ctx.ok(QCoreApplication::translate("MaintenanceEngine", "AMD [amdgpu] (%1): %2")
                            .arg(gpu.card, metrics.join(QStringLiteral(", "))));
-                if (edgeTempC >= 90 || junctionTempC >= 100) {
+                if (edgeTempC >= 90) {
                     ctx.warn(QCoreApplication::translate("MaintenanceEngine", "AMD GPU (%1) running hot: edge %2°C")
                                  .arg(gpu.card)
-                                 .arg(edgeTempC >= 0 ? edgeTempC : junctionTempC));
+                                 .arg(edgeTempC));
+                } else if (junctionTempC >= 100) {
+                    ctx.warn(QCoreApplication::translate("MaintenanceEngine", "AMD GPU (%1) running hot: hotspot %2°C")
+                                 .arg(gpu.card)
+                                 .arg(junctionTempC));
                 }
             }
         } else if (gpu.driver == QLatin1String("i915") || gpu.driver == QLatin1String("xe")) {
@@ -1425,15 +1516,20 @@ void checkDkmsGpuAndSession(RunContext &ctx, bool verboseGpu)
                 }
 
                 const CmdResult pmon = ctx.runCmd(QStringLiteral("nvidia-smi"), {QStringLiteral("pmon"), QStringLiteral("-c"), QStringLiteral("1")});
+                if (pmon.canceled) {
+                    return;
+                }
                 QSet<int> pids;
-                const QStringList pmonLines = pmon.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-                for (int i = 2; i < pmonLines.size(); ++i) {
-                    const QStringList cols = pmonLines[i].simplified().split(QLatin1Char(' '));
-                    bool okPid = false;
-                    if (cols.size() >= 2) {
-                        const int pid = cols[1].toInt(&okPid);
-                        if (okPid && pid > 0) {
-                            pids.insert(pid);
+                if (pmon.exitCode == 0) {
+                    const QStringList pmonLines = pmon.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+                    for (int i = 2; i < pmonLines.size(); ++i) {
+                        const QStringList cols = pmonLines[i].simplified().split(QLatin1Char(' '));
+                        bool okPid = false;
+                        if (cols.size() >= 2) {
+                            const int pid = cols[1].toInt(&okPid);
+                            if (okPid && pid > 0) {
+                                pids.insert(pid);
+                            }
                         }
                     }
                 }
@@ -1651,7 +1747,7 @@ void checkStorageAndMemory(RunContext &ctx)
 
     for (const QString &mnt : mountsToInspect) {
         struct statvfs st {};
-        if (::statvfs(mnt.toLocal8Bit().constData(), &st) != 0 || st.f_blocks == 0) {
+        if (::statvfs(QFile::encodeName(mnt).constData(), &st) != 0 || st.f_blocks == 0) {
             ctx.warn(QCoreApplication::translate("MaintenanceEngine", "Could not inspect disk usage for %1").arg(mnt));
             continue;
         }
@@ -1757,7 +1853,7 @@ void checkStorageAndMemory(RunContext &ctx)
     }
 
     // /etc/fstab validation against active /dev/disk/by-* symlinks & block devices
-    {
+    if (QDir(QStringLiteral("/dev/disk")).exists()) {
         const QString fstabText = readTrimmedFile(QStringLiteral("/etc/fstab"));
         if (!fstabText.isEmpty()) {
             auto dirEntrySet = [](const QString &dirPath) {
@@ -2033,6 +2129,9 @@ void checkStorageAndMemory(RunContext &ctx)
                     if (report.powerOnHours >= 0) {
                         metrics << QStringLiteral("%1 h").arg(report.powerOnHours);
                     }
+                    if (metrics.isEmpty()) {
+                        metrics << QStringLiteral("OK");
+                    }
                     ctx.ok(QStringLiteral("%1 %2: %3").arg(proto, label, metrics.join(QStringLiteral(" · "))));
                 }
             } else if (hasSmartctl) {
@@ -2098,9 +2197,14 @@ void checkStorageAndMemory(RunContext &ctx)
                 }
             }
             if (tempAlarm || tempC >= 70) {
-                ctx.warn(QCoreApplication::translate("MaintenanceEngine", "Elevated NVMe temperature on %1: %2°C")
-                             .arg(label)
-                             .arg(tempC));
+                if (tempC >= 0) {
+                    ctx.warn(QCoreApplication::translate("MaintenanceEngine", "Elevated NVMe temperature on %1: %2°C")
+                                 .arg(label)
+                                 .arg(tempC));
+                } else {
+                    ctx.warn(QCoreApplication::translate("MaintenanceEngine", "NVMe temperature alarm active on %1")
+                                 .arg(label));
+                }
             }
         }
     }
@@ -2153,7 +2257,7 @@ void checkTuningAndPlasma(RunContext &ctx)
         ctx.warn(QCoreApplication::translate("MaintenanceEngine", "XDG_RUNTIME_DIR is not set (required by Wayland, PipeWire, and KDE Plasma)"));
     } else {
         struct stat st {};
-        if (::stat(runtimeDir.toLocal8Bit().constData(), &st) == 0) {
+        if (::stat(QFile::encodeName(runtimeDir).constData(), &st) == 0) {
             const mode_t perms = st.st_mode & 0777;
             if (st.st_uid != ::getuid() || perms != 0700) {
                 ctx.warn(QCoreApplication::translate("MaintenanceEngine", "XDG_RUNTIME_DIR (%1) has unexpected ownership or permissions (mode 0%2, expected 0700)")
@@ -2303,21 +2407,26 @@ void checkXbps(RunContext &ctx)
     if (orphRes.canceled) {
         return;
     }
-    QStringList orphans;
-    for (const QString &ln : orphRes.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-        const QString t = ln.trimmed();
-        if (!t.isEmpty()) {
-            orphans.append(t);
-        }
-    }
-    if (!orphans.isEmpty()) {
-        QStringList preview = orphans.mid(0, 8);
-        QString suffix = (orphans.size() > 8) ? QStringLiteral("…") : QString();
-        ctx.warn(QCoreApplication::translate("MaintenanceEngine", "%1 XBPS orphan package(s): %2%3")
-                     .arg(orphans.size())
-                     .arg(preview.join(QStringLiteral(", ")), suffix));
+    if (orphRes.exitCode != 0) {
+        ctx.warn(QCoreApplication::translate("MaintenanceEngine", "xbps-query -O failed: %1")
+                     .arg(orphRes.stdErr.trimmed().isEmpty() ? QString::number(orphRes.exitCode) : orphRes.stdErr.trimmed()));
     } else {
-        ctx.ok(QCoreApplication::translate("MaintenanceEngine", "No XBPS orphan packages"));
+        QStringList orphans;
+        for (const QString &ln : orphRes.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            const QString t = ln.trimmed();
+            if (!t.isEmpty()) {
+                orphans.append(t);
+            }
+        }
+        if (!orphans.isEmpty()) {
+            QStringList preview = orphans.mid(0, 8);
+            QString suffix = (orphans.size() > 8) ? QStringLiteral("…") : QString();
+            ctx.warn(QCoreApplication::translate("MaintenanceEngine", "%1 XBPS orphan package(s): %2%3")
+                         .arg(orphans.size())
+                         .arg(preview.join(QStringLiteral(", ")), suffix));
+        } else {
+            ctx.ok(QCoreApplication::translate("MaintenanceEngine", "No XBPS orphan packages"));
+        }
     }
 
     // Void Handbook check: unconfigured / broken-state packages (non-'ii' in xbps-query -l)
@@ -2355,7 +2464,7 @@ void checkXbps(RunContext &ctx)
         QStringLiteral("find"),
         {QStringLiteral("/etc"), QStringLiteral("-maxdepth"), QStringLiteral("4"),
          QStringLiteral("-type"), QStringLiteral("f"), QStringLiteral("-name"), QStringLiteral("*.new-*")},
-        false,
+        ctx.canUseSudo(),
         15000);
     if (!newCfgRes.canceled) {
         QStringList newCfgs;
@@ -2652,6 +2761,7 @@ void checkLogs(RunContext &ctx, int maxItems, bool includeDmesg = true)
 
     int sourcesRead = 0;
     bool dmesgUsedSudo = false;
+    bool dmesgOk = false;
 
     if (includeDmesg) {
         CmdResult dmesgErr = ctx.canUseSudo()
@@ -2662,6 +2772,7 @@ void checkLogs(RunContext &ctx, int maxItems, bool includeDmesg = true)
         }
         if (ctx.canUseSudo() && dmesgErr.exitCode == 0) {
             dmesgUsedSudo = true;
+            dmesgOk = true;
             sourcesRead++;
             MaintenanceEngine::analyzeLogBatch(
                 QStringLiteral("dmesg"),
@@ -2685,6 +2796,7 @@ void checkLogs(RunContext &ctx, int maxItems, bool includeDmesg = true)
                 return;
             }
             if (dmesgPlain.exitCode == 0) {
+                dmesgOk = true;
                 sourcesRead++;
                 MaintenanceEngine::analyzeLogBatch(
                     QStringLiteral("dmesg"),
@@ -2704,27 +2816,29 @@ void checkLogs(RunContext &ctx, int maxItems, bool includeDmesg = true)
             }
         }
 
-        const CmdResult dmesgWarn = ctx.runCmd(
-            QStringLiteral("dmesg"),
-            {QStringLiteral("--level=warn"), QStringLiteral("--color=never")},
-            dmesgUsedSudo);
-        if (dmesgWarn.canceled) {
-            return;
-        }
-        if (dmesgWarn.exitCode == 0) {
-            MaintenanceEngine::analyzeLogBatch(
+        if (dmesgOk) {
+            const CmdResult dmesgWarn = ctx.runCmd(
                 QStringLiteral("dmesg"),
-                dmesgWarn.stdOut.split(QLatin1Char('\n')),
-                QStringLiteral("warn"),
-                ctx.db,
-                realErrs,
-                realErrOrder,
-                realWarns,
-                realWarnOrder,
-                suppressedTotal,
-                hitsById,
-                samplesById,
-                &excludedItems);
+                {QStringLiteral("--level=warn"), QStringLiteral("--color=never")},
+                dmesgUsedSudo);
+            if (dmesgWarn.canceled) {
+                return;
+            }
+            if (dmesgWarn.exitCode == 0) {
+                MaintenanceEngine::analyzeLogBatch(
+                    QStringLiteral("dmesg"),
+                    dmesgWarn.stdOut.split(QLatin1Char('\n')),
+                    QStringLiteral("warn"),
+                    ctx.db,
+                    realErrs,
+                    realErrOrder,
+                    realWarns,
+                    realWarnOrder,
+                    suppressedTotal,
+                    hitsById,
+                    samplesById,
+                    &excludedItems);
+            }
         }
     }
 
@@ -2799,7 +2913,7 @@ void checkLogs(RunContext &ctx, int maxItems, bool includeDmesg = true)
         const QString disp = QStringLiteral("[%1]%2 %3").arg(item.source, mult, item.normLine);
         ctx.recordExcludedSample(item.exclusionId, disp);
         ctx.summary.suppressedFindings.append(
-            {ctx.currentSection, item.originalLevel, disp, item.normLine, ExclusionScope::Log, item.exclusionId});
+            {ctx.currentSection, item.originalLevel, disp, item.normLine, ExclusionScope::Log, item.exclusionId, qMax(1, item.count)});
     }
 
     if (sourcesRead == 0) {
@@ -3007,16 +3121,25 @@ CleanupChanges runCleanup(RunContext &ctx)
     bool kdeCachesTouched = false;
     bool fontconfigTouched = false;
     const QString verb = ctx.opts.dryRun ? QCoreApplication::translate("MaintenanceEngine", "would free") : QCoreApplication::translate("MaintenanceEngine", "freed");
-    const UserProcessSnapshot &userProcs = ctx.userProcesses();
+    const std::atomic_bool *cancelPtr = ctx.cb.cancelFlag.get();
+
+    // Refresh process & Flatpak snapshot lazily right before live-app cleanups so apps launched mid-run are respected.
+    UserProcessSnapshot userProcs = ctx.refreshUserProcesses();
     QSet<QString> runningComms;
-    for (auto it = userProcs.pidsByComm.constBegin(); it != userProcs.pidsByComm.constEnd(); ++it) {
-        runningComms.insert(it.key());
-    }
+    auto syncRunningProcs = [&]() {
+        userProcs = ctx.refreshUserProcesses();
+        runningComms.clear();
+        for (auto it = userProcs.pidsByComm.constBegin(); it != userProcs.pidsByComm.constEnd(); ++it) {
+            runningComms.insert(it.key());
+        }
+    };
+    syncRunningProcs();
 
     // 1. Privileged system cleanup (XBPS, orphans, vkpurge, rotated socklog)
     if (ctx.canUseSudo()) {
         const QString xbpsCache = QStringLiteral("/var/cache/xbps");
-        const qint64 beforeXbps = MaintenanceEngine::directorySize(xbpsCache);
+        const qint64 beforeXbps = MaintenanceEngine::directorySize(xbpsCache, cancelPtr);
+        qint64 currentXbpsSize = beforeXbps;
         const QString flag = deep ? QStringLiteral("-OO") : QStringLiteral("-O");
         const QString desc = deep
             ? QCoreApplication::translate("MaintenanceEngine", "outdated & uninstalled XBPS cache packages (-OO)")
@@ -3032,7 +3155,8 @@ CleanupChanges runCleanup(RunContext &ctx)
                     if (res.canceled) {
                         return changes;
                     }
-                    const qint64 afterXbps = MaintenanceEngine::directorySize(xbpsCache);
+                    const qint64 afterXbps = MaintenanceEngine::directorySize(xbpsCache, cancelPtr);
+                    currentXbpsSize = afterXbps;
                     const qint64 freed = qMax<qint64>(0, beforeXbps - afterXbps);
                     ctx.summary.freedBytes += freed;
                     if (freed > 0) {
@@ -3046,7 +3170,7 @@ CleanupChanges runCleanup(RunContext &ctx)
                 }
             }
             if (deep && !ctx.isCanceled()) {
-                const qint64 remXbps = MaintenanceEngine::directorySize(xbpsCache);
+                const qint64 remXbps = currentXbpsSize;
                 if (remXbps > 500LL * 1024LL * 1024LL) {
                     if (ctx.confirm(
                             QCoreApplication::translate("MaintenanceEngine", "%1 of installed packages remain in /var/cache/xbps. Clear *.xbps/*.sig archives (keeping *-repodata)?")
@@ -3067,14 +3191,19 @@ CleanupChanges runCleanup(RunContext &ctx)
                             if (res.canceled) {
                                 return changes;
                             }
-                            const qint64 afterAll = MaintenanceEngine::directorySize(xbpsCache);
+                            const qint64 afterAll = MaintenanceEngine::directorySize(xbpsCache, cancelPtr);
                             const qint64 freed2 = qMax<qint64>(0, remXbps - afterAll);
                             ctx.summary.freedBytes += freed2;
                             if (freed2 > 0) {
                                 changes.storageChanged = true;
                             }
-                            ctx.ok(QCoreApplication::translate("MaintenanceEngine", "Cached .xbps archives purged (repodata kept): freed %1")
-                                       .arg(MaintenanceEngine::formatBytes(freed2)));
+                            if (res.exitCode == 0) {
+                                ctx.ok(QCoreApplication::translate("MaintenanceEngine", "Cached .xbps archives purged (repodata kept): freed %1")
+                                           .arg(MaintenanceEngine::formatBytes(freed2)));
+                            } else {
+                                ctx.warn(QCoreApplication::translate("MaintenanceEngine", "Failed to purge cached .xbps archives: %1")
+                                             .arg(res.stdErr.trimmed()));
+                            }
                         }
                     }
                 }
@@ -3119,39 +3248,47 @@ CleanupChanges runCleanup(RunContext &ctx)
 
         // 1c. XBPS orphans
         const CmdResult orphProbe = ctx.runCmd(QStringLiteral("xbps-query"), {QStringLiteral("-O")});
-        QStringList orphans;
-        for (const QString &ln : orphProbe.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-            const QString t = ln.trimmed();
-            if (!t.isEmpty()) {
-                orphans.append(t);
-            }
+        if (orphProbe.canceled) {
+            return changes;
         }
-        if (!orphans.isEmpty()) {
-            const QString preview = orphans.mid(0, 12).join(QStringLiteral(", "))
-                + (orphans.size() > 12 ? QStringLiteral("…") : QString());
-            if (ctx.confirm(QCoreApplication::translate("MaintenanceEngine", "Remove %1 XBPS orphan package(s) via 'xbps-remove -o'?\nDetected: %2")
-                                .arg(orphans.size())
-                                .arg(preview),
-                            true)) {
-                if (ctx.opts.dryRun) {
-                    ctx.info(QCoreApplication::translate("MaintenanceEngine", "[dry-run] Would run: sudo xbps-remove -oy"));
-                } else {
-                    const CmdResult res = ctx.runCmd(QStringLiteral("xbps-remove"), {QStringLiteral("-oy")}, true, 120000);
-                    ctx.invalidateXbpsListCache();
-                    if (res.canceled) {
-                        return changes;
-                    }
-                    if (res.exitCode == 0) {
-                        changes.xbpsOrphansRemoved = true;
-                        changes.storageChanged = true;
-                        ctx.ok(QCoreApplication::translate("MaintenanceEngine", "Removed %1 XBPS orphan package(s)").arg(orphans.size()));
-                    } else {
-                        ctx.warn(QCoreApplication::translate("MaintenanceEngine", "Failed to remove orphans: %1").arg(res.stdErr.trimmed()));
-                    }
+        if (orphProbe.exitCode != 0) {
+            ctx.warn(QCoreApplication::translate("MaintenanceEngine", "Could not query XBPS orphan packages: %1")
+                         .arg(orphProbe.stdErr.trimmed().isEmpty() ? QString::number(orphProbe.exitCode) : orphProbe.stdErr.trimmed()));
+        } else {
+            QStringList orphans;
+            for (const QString &ln : orphProbe.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                const QString t = ln.trimmed();
+                if (!t.isEmpty()) {
+                    orphans.append(t);
                 }
             }
-        } else {
-            ctx.ok(QCoreApplication::translate("MaintenanceEngine", "XBPS: no orphan packages to remove"));
+            if (!orphans.isEmpty()) {
+                const QString preview = orphans.mid(0, 12).join(QStringLiteral(", "))
+                    + (orphans.size() > 12 ? QStringLiteral("…") : QString());
+                if (ctx.confirm(QCoreApplication::translate("MaintenanceEngine", "Remove %1 XBPS orphan package(s) via 'xbps-remove -o'?\nDetected: %2")
+                                    .arg(orphans.size())
+                                    .arg(preview),
+                                true)) {
+                    if (ctx.opts.dryRun) {
+                        ctx.info(QCoreApplication::translate("MaintenanceEngine", "[dry-run] Would run: sudo xbps-remove -oy"));
+                    } else {
+                        const CmdResult res = ctx.runCmd(QStringLiteral("xbps-remove"), {QStringLiteral("-oy")}, true, 120000);
+                        ctx.invalidateXbpsListCache();
+                        if (res.canceled) {
+                            return changes;
+                        }
+                        if (res.exitCode == 0) {
+                            changes.xbpsOrphansRemoved = true;
+                            changes.storageChanged = true;
+                            ctx.ok(QCoreApplication::translate("MaintenanceEngine", "Removed %1 XBPS orphan package(s)").arg(orphans.size()));
+                        } else {
+                            ctx.warn(QCoreApplication::translate("MaintenanceEngine", "Failed to remove orphans: %1").arg(res.stdErr.trimmed()));
+                        }
+                    }
+                }
+            } else {
+                ctx.ok(QCoreApplication::translate("MaintenanceEngine", "XBPS: no orphan packages to remove"));
+            }
         }
 
         if (ctx.isCanceled()) {
@@ -3161,87 +3298,95 @@ CleanupChanges runCleanup(RunContext &ctx)
         // 1c. Old kernels (vkpurge) — keep newest fallback kernel in standard Clean; purge all in Deep clean
         if (!QStandardPaths::findExecutable(QStringLiteral("vkpurge")).isEmpty()) {
             const CmdResult vk = ctx.runCmd(QStringLiteral("vkpurge"), {QStringLiteral("list")});
-            QStringList oldK;
-            for (const QString &ln : vk.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-                const QString t = ln.trimmed();
-                if (!t.isEmpty()) {
-                    oldK.append(t);
-                }
+            if (vk.canceled) {
+                return changes;
             }
-            if (!oldK.isEmpty()) {
-                const QStringList toPurge = MaintenanceEngine::selectOldKernelsToPurge(oldK, !deep);
-                if (toPurge.isEmpty()) {
-                    ctx.ok(QCoreApplication::translate(
-                               "MaintenanceEngine",
-                               "vkpurge: keeping 1 fallback kernel (%1) for safety — enable Deep clean to purge all")
-                               .arg(oldK.first()));
-                } else if (deep) {
-                    if (ctx.confirm(QCoreApplication::translate("MaintenanceEngine", "Purge all old kernel(s) (%1) with 'vkpurge rm all'?")
-                                        .arg(toPurge.join(QStringLiteral(", "))),
-                                    true)) {
-                        if (ctx.opts.dryRun) {
-                            ctx.info(QCoreApplication::translate("MaintenanceEngine", "[dry-run] Would run: sudo vkpurge rm all (%1)")
-                                         .arg(toPurge.join(QStringLiteral(", "))));
-                        } else {
-                            const CmdResult res = ctx.runCmd(QStringLiteral("vkpurge"), {QStringLiteral("rm"), QStringLiteral("all")}, true, 120000);
-                            ctx.invalidateXbpsListCache();
-                            if (res.canceled) {
-                                return changes;
-                            }
-                            if (res.exitCode == 0) {
-                                changes.kernelsPurged = true;
-                                changes.storageChanged = true;
-                                ctx.ok(QCoreApplication::translate("MaintenanceEngine", "Purged old kernel(s): %1").arg(toPurge.join(QStringLiteral(", "))));
-                            } else {
-                                ctx.warn(QCoreApplication::translate("MaintenanceEngine", "vkpurge failed: %1").arg(res.stdErr.trimmed()));
-                            }
-                        }
+            if (vk.exitCode != 0) {
+                ctx.warn(QCoreApplication::translate("MaintenanceEngine", "vkpurge list failed: %1")
+                             .arg(vk.stdErr.trimmed().isEmpty() ? QString::number(vk.exitCode) : vk.stdErr.trimmed()));
+            } else {
+                QStringList oldK;
+                for (const QString &ln : vk.stdOut.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                    const QString t = ln.trimmed();
+                    if (!t.isEmpty()) {
+                        oldK.append(t);
                     }
-                } else {
-                    const QStringList sortedAll = MaintenanceEngine::selectOldKernelsToPurge(oldK, false);
-                    const QString keptFallback = sortedAll.isEmpty() ? QString() : sortedAll.last();
-                    if (ctx.confirm(QCoreApplication::translate(
-                                        "MaintenanceEngine",
-                                        "Purge %1 older kernel(s) (%2) with vkpurge (keeping newest fallback %3)?")
-                                        .arg(toPurge.size())
-                                        .arg(toPurge.join(QStringLiteral(", ")), keptFallback),
-                                    true)) {
-                        if (ctx.opts.dryRun) {
-                            ctx.info(QCoreApplication::translate(
-                                         "MaintenanceEngine",
-                                         "[dry-run] Would run: sudo vkpurge rm %1 (keeping fallback %2)")
-                                         .arg(toPurge.join(QLatin1Char(' ')), keptFallback));
-                        } else {
-                            QStringList purgedList;
-                            for (const QString &kver : toPurge) {
-                                if (ctx.isCanceled()) {
-                                    return changes;
-                                }
-                                const CmdResult res = ctx.runCmd(QStringLiteral("vkpurge"), {QStringLiteral("rm"), kver}, true, 120000);
+                }
+                if (!oldK.isEmpty()) {
+                    const QStringList toPurge = MaintenanceEngine::selectOldKernelsToPurge(oldK, !deep);
+                    if (toPurge.isEmpty()) {
+                        ctx.ok(QCoreApplication::translate(
+                                   "MaintenanceEngine",
+                                   "vkpurge: keeping 1 fallback kernel (%1) for safety — enable Deep clean to purge all")
+                                   .arg(oldK.first()));
+                    } else if (deep) {
+                        if (ctx.confirm(QCoreApplication::translate("MaintenanceEngine", "Purge all old kernel(s) (%1) with 'vkpurge rm all'?")
+                                            .arg(toPurge.join(QStringLiteral(", "))),
+                                        true)) {
+                            if (ctx.opts.dryRun) {
+                                ctx.info(QCoreApplication::translate("MaintenanceEngine", "[dry-run] Would run: sudo vkpurge rm all (%1)")
+                                             .arg(toPurge.join(QStringLiteral(", "))));
+                            } else {
+                                const CmdResult res = ctx.runCmd(QStringLiteral("vkpurge"), {QStringLiteral("rm"), QStringLiteral("all")}, true, 120000);
+                                ctx.invalidateXbpsListCache();
                                 if (res.canceled) {
                                     return changes;
                                 }
                                 if (res.exitCode == 0) {
-                                    purgedList.append(kver);
+                                    changes.kernelsPurged = true;
+                                    changes.storageChanged = true;
+                                    ctx.ok(QCoreApplication::translate("MaintenanceEngine", "Purged old kernel(s): %1").arg(toPurge.join(QStringLiteral(", "))));
                                 } else {
-                                    ctx.warn(QCoreApplication::translate("MaintenanceEngine", "vkpurge rm %1 failed: %2")
-                                                 .arg(kver, res.stdErr.trimmed()));
+                                    ctx.warn(QCoreApplication::translate("MaintenanceEngine", "vkpurge failed: %1").arg(res.stdErr.trimmed()));
                                 }
                             }
-                            if (!purgedList.isEmpty()) {
-                                ctx.invalidateXbpsListCache();
-                                changes.kernelsPurged = true;
-                                changes.storageChanged = true;
-                                ctx.ok(QCoreApplication::translate(
-                                           "MaintenanceEngine",
-                                           "Purged older kernel(s): %1 (kept fallback %2)")
-                                           .arg(purgedList.join(QStringLiteral(", ")), keptFallback));
+                        }
+                    } else {
+                        const QStringList sortedAll = MaintenanceEngine::selectOldKernelsToPurge(oldK, false);
+                        const QString keptFallback = sortedAll.isEmpty() ? QString() : sortedAll.last();
+                        if (ctx.confirm(QCoreApplication::translate(
+                                            "MaintenanceEngine",
+                                            "Purge %1 older kernel(s) (%2) with vkpurge (keeping newest fallback %3)?")
+                                            .arg(toPurge.size())
+                                            .arg(toPurge.join(QStringLiteral(", ")), keptFallback),
+                                        true)) {
+                            if (ctx.opts.dryRun) {
+                                ctx.info(QCoreApplication::translate(
+                                             "MaintenanceEngine",
+                                             "[dry-run] Would run: sudo vkpurge rm %1 (keeping fallback %2)")
+                                             .arg(toPurge.join(QLatin1Char(' ')), keptFallback));
+                            } else {
+                                QStringList purgedList;
+                                for (const QString &kver : toPurge) {
+                                    if (ctx.isCanceled()) {
+                                        return changes;
+                                    }
+                                    const CmdResult res = ctx.runCmd(QStringLiteral("vkpurge"), {QStringLiteral("rm"), kver}, true, 120000);
+                                    if (res.canceled) {
+                                        return changes;
+                                    }
+                                    if (res.exitCode == 0) {
+                                        purgedList.append(kver);
+                                    } else {
+                                        ctx.warn(QCoreApplication::translate("MaintenanceEngine", "vkpurge rm %1 failed: %2")
+                                                     .arg(kver, res.stdErr.trimmed()));
+                                    }
+                                }
+                                if (!purgedList.isEmpty()) {
+                                    ctx.invalidateXbpsListCache();
+                                    changes.kernelsPurged = true;
+                                    changes.storageChanged = true;
+                                    ctx.ok(QCoreApplication::translate(
+                                               "MaintenanceEngine",
+                                               "Purged older kernel(s): %1 (kept fallback %2)")
+                                               .arg(purgedList.join(QStringLiteral(", ")), keptFallback));
+                                }
                             }
                         }
                     }
+                } else {
+                    ctx.ok(QCoreApplication::translate("MaintenanceEngine", "vkpurge: no old kernels to purge"));
                 }
-            } else {
-                ctx.ok(QCoreApplication::translate("MaintenanceEngine", "vkpurge: no old kernels to purge"));
             }
         }
 
@@ -3282,13 +3427,22 @@ CleanupChanges runCleanup(RunContext &ctx)
                         ctx.info(QCoreApplication::translate("MaintenanceEngine", "[dry-run] Would remove %1 rotated log archive(s) in /var/log/socklog")
                                      .arg(rotFiles.size()));
                     } else {
-                        ctx.runCmd(
+                        const CmdResult rotDel = ctx.runCmd(
                             QStringLiteral("find"),
                             {socklogRoot, QStringLiteral("-type"), QStringLiteral("f"),
                              QStringLiteral("-name"), QStringLiteral("@*"),
                              QStringLiteral("-mtime"), QStringLiteral("+14"), QStringLiteral("-delete")},
                             true);
-                        ctx.ok(QCoreApplication::translate("MaintenanceEngine", "Cleaned %1 rotated socklog archive(s)").arg(rotFiles.size()));
+                        if (rotDel.canceled) {
+                            return changes;
+                        }
+                        if (rotDel.exitCode == 0) {
+                            changes.storageChanged = true;
+                            ctx.ok(QCoreApplication::translate("MaintenanceEngine", "Cleaned %1 rotated socklog archive(s)").arg(rotFiles.size()));
+                        } else {
+                            ctx.warn(QCoreApplication::translate("MaintenanceEngine", "Failed to clean rotated socklog archives: %1")
+                                         .arg(rotDel.stdErr.trimmed()));
+                        }
                     }
                 }
             }
@@ -3326,7 +3480,10 @@ CleanupChanges runCleanup(RunContext &ctx)
                 const int tab = ln.indexOf(QLatin1Char('\t'));
                 if (tab > 0) {
                     const qint64 sz = ln.left(tab).trimmed().toLongLong();
-                    const QString p = ln.mid(tab + 1).trimmed();
+                    QString p = ln.mid(tab + 1);
+                    while (p.endsWith(QLatin1Char('\r')) || p.endsWith(QLatin1Char('\n'))) {
+                        p.chop(1);
+                    }
                     if (!p.isEmpty()) {
                         extraBytes += qMax<qint64>(0, sz);
                         extraPaths.append(p);
@@ -3348,13 +3505,22 @@ CleanupChanges runCleanup(RunContext &ctx)
                                      .arg(extraPaths.size())
                                      .arg(MaintenanceEngine::formatBytes(extraBytes)));
                     } else {
-                        QStringList rmArgs = {QStringLiteral("-f"), QStringLiteral("--")};
-                        rmArgs.append(extraPaths);
-                        const CmdResult delRes = ctx.runCmd(QStringLiteral("rm"), rmArgs, true, 30000);
-                        if (delRes.canceled) {
-                            return changes;
+                        constexpr int kRmChunkSize = 200;
+                        bool allOk = true;
+                        QString lastErr;
+                        for (int off = 0; off < extraPaths.size(); off += kRmChunkSize) {
+                            QStringList rmArgs = {QStringLiteral("-f"), QStringLiteral("--")};
+                            rmArgs.append(extraPaths.mid(off, kRmChunkSize));
+                            const CmdResult delRes = ctx.runCmd(QStringLiteral("rm"), rmArgs, true, 30000);
+                            if (delRes.canceled) {
+                                return changes;
+                            }
+                            if (delRes.exitCode != 0) {
+                                allOk = false;
+                                lastErr = delRes.stdErr.trimmed();
+                            }
                         }
-                        if (delRes.exitCode == 0) {
+                        if (allOk) {
                             ctx.summary.freedBytes += extraBytes;
                             changes.storageChanged = true;
                             ctx.ok(QCoreApplication::translate(
@@ -3364,7 +3530,7 @@ CleanupChanges runCleanup(RunContext &ctx)
                                        .arg(extraPaths.size()));
                         } else {
                             ctx.warn(QCoreApplication::translate("MaintenanceEngine", "Failed to remove rotated /var/log archives: %1")
-                                         .arg(delRes.stdErr.trimmed()));
+                                         .arg(lastErr));
                         }
                     }
                 }
@@ -3431,15 +3597,18 @@ CleanupChanges runCleanup(RunContext &ctx)
         }
 
         const QString fpCache = home + QStringLiteral("/.cache/flatpak");
-        if (QFileInfo(fpCache).isDir() && MaintenanceEngine::directorySize(fpCache) > 1024 * 1024) {
-            const auto [freed, cnt] = MaintenanceEngine::removePathContents(fpCache, 0, ctx.opts.dryRun);
-            ctx.summary.freedBytes += freed;
-            ctx.ok(QCoreApplication::translate("MaintenanceEngine", "~/.cache/flatpak: %1 %2 (%3 files)")
-                       .arg(verb, MaintenanceEngine::formatBytes(freed))
-                       .arg(cnt));
+        if (QFileInfo(fpCache).isDir() && MaintenanceEngine::directorySize(fpCache, cancelPtr) > 1024 * 1024) {
+            const auto [freed, cnt] = MaintenanceEngine::removePathContents(fpCache, 0, ctx.opts.dryRun, cancelPtr);
+            if (freed > 0 || cnt > 0) {
+                ctx.summary.freedBytes += freed;
+                ctx.ok(QCoreApplication::translate("MaintenanceEngine", "~/.cache/flatpak: %1 %2 (%3 files)")
+                           .arg(verb, MaintenanceEngine::formatBytes(freed))
+                           .arg(cnt));
+            }
         }
 
         if (deep) {
+            syncRunningProcs();
             const QDir varApp(home + QStringLiteral("/.var/app"));
             if (varApp.exists()) {
                 qint64 fpFreed = 0;
@@ -3447,16 +3616,21 @@ CleanupChanges runCleanup(RunContext &ctx)
                 int fpSkippedRunning = 0;
                 const QSet<QString> &safeSubs = safeFlatpakCacheSubdirs();
                 for (const QString &appDir : varApp.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+                    if (ctx.isCanceled()) {
+                        return changes;
+                    }
                     const QDir cacheRoot(varApp.filePath(appDir) + QStringLiteral("/cache"));
                     if (!cacheRoot.exists()) {
                         continue;
                     }
-                    // Skip Flatpak apps that are currently running so open cache DBs are never touched
-                    bool fpAppRunning = false;
-                    for (const QString &cmd : userProcs.cmdlines) {
-                        if (cmd.contains(appDir, Qt::CaseInsensitive)) {
-                            fpAppRunning = true;
-                            break;
+                    // Skip Flatpak apps that are currently running (checked via .flatpak/*/info + /proc cmdlines)
+                    bool fpAppRunning = userProcs.runningFlatpakIds.contains(appDir);
+                    if (!fpAppRunning) {
+                        for (const QString &cmd : userProcs.cmdlines) {
+                            if (cmd.contains(appDir, Qt::CaseInsensitive)) {
+                                fpAppRunning = true;
+                                break;
+                            }
                         }
                     }
                     if (fpAppRunning) {
@@ -3466,7 +3640,7 @@ CleanupChanges runCleanup(RunContext &ctx)
                     for (const QString &sub : cacheRoot.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
                         if (safeSubs.contains(sub) || sub.startsWith(QStringLiteral("qtshadercache"))) {
                             const auto [fb, fc] =
-                                MaintenanceEngine::removePathContents(cacheRoot.filePath(sub), 0, ctx.opts.dryRun);
+                                MaintenanceEngine::removePathContents(cacheRoot.filePath(sub), 0, ctx.opts.dryRun, cancelPtr);
                             fpFreed += fb;
                             fpCnt += fc;
                         }
@@ -3576,13 +3750,12 @@ CleanupChanges runCleanup(RunContext &ctx)
         }
         if (fi.isFile()) {
             const qint64 sz = fi.size();
-            if (!ctx.opts.dryRun) {
-                QFile::remove(t.path);
+            if (ctx.opts.dryRun || QFile::remove(t.path)) {
+                ctx.summary.freedBytes += sz;
+                ctx.ok(QCoreApplication::translate("MaintenanceEngine", "%1: %2 %3").arg(t.label, verb, MaintenanceEngine::formatBytes(sz)));
             }
-            ctx.summary.freedBytes += sz;
-            ctx.ok(QCoreApplication::translate("MaintenanceEngine", "%1: %2 %3").arg(t.label, verb, MaintenanceEngine::formatBytes(sz)));
         } else if (fi.isDir()) {
-            const auto [freed, cnt] = MaintenanceEngine::removePathContents(t.path, t.minAgeDays, ctx.opts.dryRun);
+            const auto [freed, cnt] = MaintenanceEngine::removePathContents(t.path, t.minAgeDays, ctx.opts.dryRun, cancelPtr);
             if (freed > 0 || cnt > 0) {
                 ctx.summary.freedBytes += freed;
                 if (t.isFontconfig) {
@@ -3596,6 +3769,7 @@ CleanupChanges runCleanup(RunContext &ctx)
     }
 
     // 3b. Closed desktop app crash reports (>7d in Clean, all in Deep)
+    syncRunningProcs();
     {
         struct CrashSpec {
             QString baseRel;
@@ -3641,6 +3815,7 @@ CleanupChanges runCleanup(RunContext &ctx)
 
     // 3c. Safe browser & Electron HTTP/GPU caches (ONLY when the app is NOT running; never touches cookies/sessions)
     if (!ctx.isCanceled()) {
+        syncRunningProcs();
         QStringList skippedRunningApps;
         const QVector<MaintenanceEngine::SafeAppCacheTarget> appCaches =
             MaintenanceEngine::collectSafeDesktopAppCaches(home, runningComms, userProcs.cmdlines, &skippedRunningApps);
@@ -3722,13 +3897,12 @@ CleanupChanges runCleanup(RunContext &ctx)
             const QFileInfo fi(iconCache);
             if (fi.isFile() && !fi.isSymLink()) {
                 const qint64 sz = fi.size();
-                if (!ctx.opts.dryRun) {
-                    QFile::remove(iconCache);
+                if (ctx.opts.dryRun || QFile::remove(iconCache)) {
+                    ctx.summary.freedBytes += sz;
+                    kdeCachesTouched = true;
+                    ctx.ok(QCoreApplication::translate("MaintenanceEngine", "KDE Plasma cache (%1): %2 %3")
+                               .arg(fi.fileName(), verb, MaintenanceEngine::formatBytes(sz)));
                 }
-                ctx.summary.freedBytes += sz;
-                kdeCachesTouched = true;
-                ctx.ok(QCoreApplication::translate("MaintenanceEngine", "KDE Plasma cache (%1): %2 %3")
-                           .arg(fi.fileName(), verb, MaintenanceEngine::formatBytes(sz)));
             }
         }
     }
@@ -3765,11 +3939,10 @@ CleanupChanges runCleanup(RunContext &ctx)
                 continue;
             }
             if (st.st_mtime < cutoffSecs) {
-                if (!ctx.opts.dryRun) {
-                    QFile::remove(fp);
+                if (ctx.opts.dryRun || QFile::remove(fp)) {
+                    tmpFreed += st.st_size;
+                    tmpCnt++;
                 }
-                tmpFreed += st.st_size;
-                tmpCnt++;
             }
         }
         if (tmpCnt > 0) {
@@ -3800,17 +3973,16 @@ CleanupChanges runCleanup(RunContext &ctx)
                 }
                 if (fpCacheNameRe.match(name).hasMatch() && S_ISDIR(st.st_mode)) {
                     if (!flatpakRunning && st.st_mtime < fpCacheCutoff) {
-                        const qint64 dirSz = MaintenanceEngine::directorySize(fp);
                         if (st.st_uid == myUid) {
-                            const auto [fb, fc] = MaintenanceEngine::removePathContents(fp, 0, ctx.opts.dryRun);
+                            const auto [fb, fc] = MaintenanceEngine::removePathContents(fp, 0, ctx.opts.dryRun, cancelPtr);
                             if (!ctx.opts.dryRun) {
                                 QDir().rmdir(fp);
                             }
-                            varTmpFreed += qMax(fb, dirSz);
+                            varTmpFreed += fb;
                             varTmpCnt += qMax(1, fc);
-                        } else if (ctx.canUseSudo()) {
+                        } else if (st.st_uid == 0 && ctx.canUseSudo()) {
                             rootFpCaches.append(fp);
-                            rootFpBytes += dirSz;
+                            rootFpBytes += MaintenanceEngine::directorySize(fp, cancelPtr);
                         }
                     }
                     continue;
@@ -3829,11 +4001,10 @@ CleanupChanges runCleanup(RunContext &ctx)
                     continue;
                 }
                 if (st.st_uid == myUid && S_ISREG(st.st_mode) && st.st_mtime < varTmpCutoff) {
-                    if (!ctx.opts.dryRun) {
-                        QFile::remove(fp);
+                    if (ctx.opts.dryRun || QFile::remove(fp)) {
+                        varTmpFreed += st.st_size;
+                        varTmpCnt++;
                     }
-                    varTmpFreed += st.st_size;
-                    varTmpCnt++;
                 }
             }
         }
@@ -3888,11 +4059,13 @@ CleanupChanges runCleanup(RunContext &ctx)
     // 6. User Trash (with confirmation)
     const QString trashFiles = home + QStringLiteral("/.local/share/Trash/files");
     const QString trashInfo = home + QStringLiteral("/.local/share/Trash/info");
-    const qint64 trashSz = MaintenanceEngine::directorySize(trashFiles);
+    const qint64 trashSz = MaintenanceEngine::directorySize(trashFiles, cancelPtr);
     if (trashSz > 0) {
         if (ctx.confirm(QCoreApplication::translate("MaintenanceEngine", "Empty user Trash (%1)?").arg(MaintenanceEngine::formatBytes(trashSz)), deep)) {
-            const auto [f1, c1] = MaintenanceEngine::removePathContents(trashFiles, 0, ctx.opts.dryRun);
-            MaintenanceEngine::removePathContents(trashInfo, 0, ctx.opts.dryRun);
+            const auto [f1, c1] = MaintenanceEngine::removePathContents(trashFiles, 0, ctx.opts.dryRun, cancelPtr);
+            if (ctx.opts.dryRun || QDir(trashFiles).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty()) {
+                MaintenanceEngine::removePathContents(trashInfo, 0, ctx.opts.dryRun, cancelPtr);
+            }
             ctx.summary.freedBytes += f1;
             ctx.ok(QCoreApplication::translate("MaintenanceEngine", "User Trash emptied: %1 %2 (%3 items)")
                        .arg(verb, MaintenanceEngine::formatBytes(f1))
@@ -3941,7 +4114,7 @@ CleanupChanges runCleanup(RunContext &ctx)
             };
             QStringList shArgs = {
                 QStringLiteral("-c"),
-                QStringLiteral("for f in \"$@\"; do [ -f \"$f\" ] && [ -s \"$f\" ] && printf \"%s\\t%s\\n\" \"$(stat -c %s \"$f\" 2>/dev/null || echo 0)\" \"$f\"; done"),
+                QStringLiteral("for f in \"$@\"; do [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ -s \"$f\" ] && printf \"%s\\t%s\\n\" \"$(stat -c %s \"$f\" 2>/dev/null || echo 0)\" \"$f\"; done"),
                 QStringLiteral("_"),
             };
             shArgs.append(rootHistCandidates);
@@ -4339,6 +4512,7 @@ CleanupChanges runCleanup(RunContext &ctx)
 
         // 7e. Opt-in safe SQLite VACUUM for closed Mozilla-family browser profiles (zero data loss)
         if (!ctx.isCanceled() && !QStandardPaths::findExecutable(QStringLiteral("sqlite3")).isEmpty()) {
+            syncRunningProcs();
             QStringList skippedSqliteApps;
             const QStringList sqliteDbs = MaintenanceEngine::collectFirefoxFamilySqliteDbs(
                 home, runningComms, userProcs.cmdlines, &skippedSqliteApps);
@@ -4358,15 +4532,25 @@ CleanupChanges runCleanup(RunContext &ctx)
                         ctx.info(QCoreApplication::translate("MaintenanceEngine", "[dry-run] Would compact %1 SQLite database(s) with VACUUM")
                                      .arg(sqliteDbs.size()));
                     } else {
+                        // Re-verify running browsers & lock/WAL sidecars right after user confirmation
+                        syncRunningProcs();
+                        const QStringList liveSafeList = MaintenanceEngine::collectFirefoxFamilySqliteDbs(
+                            home, runningComms, userProcs.cmdlines, nullptr);
+                        const QSet<QString> liveSafeSet(liveSafeList.begin(), liveSafeList.end());
                         qint64 vacuumSaved = 0;
                         int vacuumedCount = 0;
                         for (const QString &dbPath : sqliteDbs) {
                             if (ctx.isCanceled()) {
                                 return changes;
                             }
+                            if (!liveSafeSet.contains(dbPath)
+                                || QFileInfo::exists(dbPath + QStringLiteral("-wal"))
+                                || QFileInfo::exists(dbPath + QStringLiteral("-shm"))) {
+                                continue;
+                            }
                             const qint64 beforeSz = QFileInfo(dbPath).size();
                             const CmdResult vRes = ctx.runCmd(
-                                QStringLiteral("sqlite3"), {dbPath, QStringLiteral("VACUUM;")}, false, 30000);
+                                QStringLiteral("sqlite3"), {dbPath, QStringLiteral("VACUUM;")}, false, 120000);
                             if (vRes.canceled) {
                                 return changes;
                             }
@@ -4410,31 +4594,41 @@ CleanupChanges runCleanup(RunContext &ctx)
     // 8. Smart multi-SSD/NVMe TRIM in deep mode (discovers all TRIM-capable mounts via lsblk, skips HDDs)
     if (deep && !QStandardPaths::findExecutable(QStringLiteral("fstrim")).isEmpty() && ctx.canUseSudo()) {
         QStringList trimTargets;
+        bool lsblkSucceeded = false;
         if (!QStandardPaths::findExecutable(QStringLiteral("lsblk")).isEmpty()) {
             CmdResult blk = ctx.runCmd(
                 QStringLiteral("lsblk"),
                 {QStringLiteral("-J"), QStringLiteral("-b"), QStringLiteral("-o"), QStringLiteral("NAME,MOUNTPOINTS,FSTYPE,DISC-MAX,RO")},
                 true,
                 8000);
+            if (blk.canceled) {
+                return changes;
+            }
             if (blk.exitCode != 0) {
                 blk = ctx.runCmd(
                     QStringLiteral("lsblk"),
                     {QStringLiteral("-J"), QStringLiteral("-b"), QStringLiteral("-o"), QStringLiteral("NAME,MOUNTPOINT,FSTYPE,DISC-MAX,RO")},
                     true,
                     8000);
+                if (blk.canceled) {
+                    return changes;
+                }
             }
             if (blk.exitCode == 0 && !blk.stdOut.trimmed().isEmpty()) {
+                lsblkSucceeded = true;
                 trimTargets = MaintenanceEngine::parseTrimCapableMounts(blk.stdOut);
             }
         }
-        if (trimTargets.isEmpty()) {
+        if (!lsblkSucceeded && trimTargets.isEmpty()) {
             trimTargets = {QStringLiteral("/")};
             const QString mounts = readTrimmedFile(QStringLiteral("/proc/mounts"));
             if (mounts.contains(QStringLiteral(" /boot/efi "))) {
                 trimTargets.append(QStringLiteral("/boot/efi"));
             }
         }
-        if (ctx.confirm(QCoreApplication::translate("MaintenanceEngine", "Run fstrim on TRIM-capable mount(s): %1?").arg(trimTargets.join(QStringLiteral(", "))), true)) {
+        if (trimTargets.isEmpty()) {
+            ctx.info(QCoreApplication::translate("MaintenanceEngine", "No TRIM-capable SSD/NVMe mounts detected — skipping fstrim"));
+        } else if (ctx.confirm(QCoreApplication::translate("MaintenanceEngine", "Run fstrim on TRIM-capable mount(s): %1?").arg(trimTargets.join(QStringLiteral(", "))), true)) {
             for (const QString &mnt : trimTargets) {
                 if (ctx.isCanceled()) {
                     return changes;
@@ -4474,14 +4668,12 @@ CleanupChanges runCleanup(RunContext &ctx)
     if (kdeCachesTouched && !ctx.opts.dryRun && !ctx.isCanceled()) {
         const QString sycocaBin = QStandardPaths::findExecutable(QStringLiteral("kbuildsycoca6"));
         if (!sycocaBin.isEmpty()) {
-            QProcess sycocaProc;
             QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
             env.insert(QStringLiteral("XDG_MENU_PREFIX"), QStringLiteral("plasma-"));
-            sycocaProc.setProcessEnvironment(env);
-            sycocaProc.start(sycocaBin, {QStringLiteral("--noincremental")});
-            if (sycocaProc.waitForFinished(20000) && sycocaProc.exitCode() == 0) {
+            const CmdResult sycocaRes = ctx.runCmd(sycocaBin, {QStringLiteral("--noincremental")}, false, 20000, &env);
+            if (!sycocaRes.canceled && sycocaRes.exitCode == 0) {
                 ctx.ok(QCoreApplication::translate("MaintenanceEngine", "KDE Plasma application & icon cache rebuilt (kbuildsycoca6)"));
-            } else {
+            } else if (!sycocaRes.canceled) {
                 ctx.info(QCoreApplication::translate("MaintenanceEngine", "KDE icon caches cleared — if any launcher icons look stale, refresh KDE Plasma via Quick Update."));
             }
         } else {
@@ -5135,13 +5327,21 @@ bool MaintenanceEngine::isWarnLogLine(const QString &normLine)
 
 QString MaintenanceEngine::detectRootFsType(const QString &procMountsContent)
 {
+    QString fallback;
+    QString resolved;
     for (const QString &ln : procMountsContent.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
         const QStringList parts = ln.split(QLatin1Char(' '));
         if (parts.size() >= 3 && parts[1] == QLatin1String("/")) {
-            return parts[2];
+            if (parts[2] == QLatin1String("rootfs")) {
+                if (fallback.isEmpty()) {
+                    fallback = parts[2];
+                }
+            } else {
+                resolved = parts[2];
+            }
         }
     }
-    return {};
+    return resolved.isEmpty() ? fallback : resolved;
 }
 
 MaintenanceHostProfile MaintenanceEngine::probeHostProfile()
@@ -5172,12 +5372,15 @@ MaintenanceHostProfile MaintenanceEngine::probeHostProfile()
     return p;
 }
 
-qint64 MaintenanceEngine::directorySize(const QString &path)
+qint64 MaintenanceEngine::directorySize(const QString &path, const std::atomic_bool *cancelFlag)
 {
-    return AppPathResolver::computePathSize(path);
+    return AppPathResolver::computePathSize(path, nullptr, cancelFlag);
 }
 
-QPair<qint64, int> MaintenanceEngine::removePathContents(const QString &dirPath, int minAgeDays, bool dryRun)
+QPair<qint64, int> MaintenanceEngine::removePathContents(const QString &dirPath,
+                                                         int minAgeDays,
+                                                         bool dryRun,
+                                                         const std::atomic_bool *cancelFlag)
 {
     const QFileInfo rootInfo(dirPath);
     if (!rootInfo.exists() || !rootInfo.isDir() || rootInfo.isSymLink()) {
@@ -5195,6 +5398,9 @@ QPair<qint64, int> MaintenanceEngine::removePathContents(const QString &dirPath,
                     QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
                     QDirIterator::Subdirectories);
     while (it.hasNext()) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+            break;
+        }
         const QString fp = it.next();
         struct stat st {};
         if (::lstat(QFile::encodeName(fp).constData(), &st) != 0) {
@@ -5208,11 +5414,10 @@ QPair<qint64, int> MaintenanceEngine::removePathContents(const QString &dirPath,
             continue;
         }
         const qint64 sz = S_ISLNK(st.st_mode) ? 0 : static_cast<qint64>(st.st_size);
-        if (!dryRun) {
-            QFile::remove(fp);
+        if (dryRun || QFile::remove(fp)) {
+            freed += sz;
+            removed++;
         }
-        freed += sz;
-        removed++;
     }
 
     // Remove emptied subdirectories deepest-first
@@ -5757,7 +5962,7 @@ MaintenanceEngine::DiskSmartReport MaintenanceEngine::parseSmartctlJson(const QS
             } else if (id == 198) {
                 r.uncorrectableSectors = rawVal;
             } else if (r.percentageUsed < 0 && (id == 177 || id == 231 || id == 233)) {
-                if (name.contains(QStringLiteral("Used"), Qt::CaseInsensitive)) {
+                if (name.contains(QStringLiteral("Used"), Qt::CaseInsensitive) && rawVal >= 0 && rawVal <= 255) {
                     r.percentageUsed = static_cast<int>(rawVal);
                 } else if (normVal >= 0 && normVal <= 100
                            && (name.contains(QStringLiteral("Life"), Qt::CaseInsensitive)
@@ -5931,12 +6136,14 @@ MaintenanceEngine::FstabValidationResult MaintenanceEngine::validateFstabContent
             checked = true;
             const QString val = unquote(devSpec.mid(6));
             QString escaped = val;
+            escaped.replace(QStringLiteral("\\040"), QStringLiteral("\\x20"));
             escaped.replace(QLatin1Char(' '), QStringLiteral("\\x20"));
             exists = existingLabels.contains(val) || existingLabels.contains(escaped);
         } else if (devSpec.startsWith(QStringLiteral("PARTLABEL="), Qt::CaseInsensitive)) {
             checked = true;
             const QString val = unquote(devSpec.mid(10));
             QString escaped = val;
+            escaped.replace(QStringLiteral("\\040"), QStringLiteral("\\x20"));
             escaped.replace(QLatin1Char(' '), QStringLiteral("\\x20"));
             exists = existingPartLabels.contains(val) || existingPartLabels.contains(escaped);
         } else if (devSpec.startsWith(QStringLiteral("/dev/")) || (isBind && devSpec.startsWith(QLatin1Char('/')))) {
@@ -6461,7 +6668,7 @@ QStringList MaintenanceEngine::parseTrimCapableMounts(const QString &lsblkJsonTe
                 walk(obj.value(QStringLiteral("children")).toArray());
             }
 
-            const bool isRo = obj.value(QStringLiteral("ro")).toBool(false);
+            const bool isRo = obj.value(QStringLiteral("ro")).toVariant().toBool();
             if (isRo) {
                 continue;
             }
@@ -6764,16 +6971,19 @@ void runParallelDiagnosticSections(RunContext &ctx, bool recordTracked)
 
     std::atomic<int> nextSlot{0};
     const MaintenanceOptions optsCopy = ctx.opts;
-    const MaintenanceDatabase dbTemplate = ctx.db;
+    MaintenanceDatabase dbTemplate = ctx.db;
+    // Detach CoW storage and precompile all regexes once before spawning threads so
+    // concurrent matches() calls are 100% read-only with zero shared mutable state.
+    dbTemplate.detachAndPrecompile();
     const bool sudoAvail = ctx.sudoAvailable;
+    const QString sudoPathCopy = ctx.sudoPath;
+    const QString stdbufPathCopy = ctx.stdbufPath;
     const auto cancelFlag = ctx.cb.cancelFlag;
 
     std::vector<std::thread> workers;
     workers.reserve(workerCount);
     for (unsigned int w = 0; w < workerCount; ++w) {
         workers.emplace_back([&]() {
-            // Each worker owns its own MaintenanceDatabase copy so regex caches have zero shared mutable state
-            const MaintenanceDatabase workerDb = dbTemplate;
             while (true) {
                 const int slot = nextSlot.fetch_add(1, std::memory_order_relaxed);
                 if (slot >= kTaskCount) {
@@ -6783,53 +6993,67 @@ void runParallelDiagnosticSections(RunContext &ctx, bool recordTracked)
                 ParallelSectionResult out;
                 out.trackedKey = tasks[idx].trackedKey;
 
-                if (!cancelFlag || !cancelFlag->load(std::memory_order_relaxed)) {
-                    MaintenanceCallbacks subCb;
-                    subCb.cancelFlag = cancelFlag;
-                    subCb.onSection = [&out](const QString &title) {
-                        RecordedSectionEvent ev;
-                        ev.kind = RecordedSectionEvent::Section;
-                        ev.text = title;
-                        out.events.append(std::move(ev));
-                    };
-                    subCb.onEntry = [&out](const MaintenanceResultEntry &entry) {
-                        RecordedSectionEvent ev;
-                        ev.kind = RecordedSectionEvent::Entry;
-                        ev.entry = entry;
-                        out.events.append(std::move(ev));
-                    };
-                    subCb.onDetail = [&out](const QString &text,
-                                            const QString &rawText,
-                                            ExclusionScope scope,
-                                            bool excludable,
-                                            const QString &matchedExclId) {
-                        RecordedSectionEvent ev;
-                        ev.kind = RecordedSectionEvent::Detail;
-                        ev.text = text;
-                        ev.rawText = rawText;
-                        ev.scope = scope;
-                        ev.excludable = excludable;
-                        ev.matchedExclusionId = matchedExclId;
-                        out.events.append(std::move(ev));
-                    };
-                    subCb.onConsoleLog = [&out](MaintenanceLogLevel lvl, const QString &line) {
-                        RecordedSectionEvent ev;
-                        ev.kind = RecordedSectionEvent::ConsoleLog;
-                        ev.logLevel = lvl;
-                        ev.text = line;
-                        out.events.append(std::move(ev));
-                    };
+                try {
+                    if (!cancelFlag || !cancelFlag->load(std::memory_order_relaxed)) {
+                        MaintenanceCallbacks subCb;
+                        subCb.cancelFlag = cancelFlag;
+                        subCb.onSection = [&out](const QString &title) {
+                            RecordedSectionEvent ev;
+                            ev.kind = RecordedSectionEvent::Section;
+                            ev.text = title;
+                            out.events.append(std::move(ev));
+                        };
+                        subCb.onEntry = [&out](const MaintenanceResultEntry &entry) {
+                            RecordedSectionEvent ev;
+                            ev.kind = RecordedSectionEvent::Entry;
+                            ev.entry = entry;
+                            out.events.append(std::move(ev));
+                        };
+                        subCb.onDetail = [&out](const QString &text,
+                                                const QString &rawText,
+                                                ExclusionScope scope,
+                                                bool excludable,
+                                                const QString &matchedExclId) {
+                            RecordedSectionEvent ev;
+                            ev.kind = RecordedSectionEvent::Detail;
+                            ev.text = text;
+                            ev.rawText = rawText;
+                            ev.scope = scope;
+                            ev.excludable = excludable;
+                            ev.matchedExclusionId = matchedExclId;
+                            out.events.append(std::move(ev));
+                        };
+                        subCb.onConsoleLog = [&out](MaintenanceLogLevel lvl, const QString &line) {
+                            RecordedSectionEvent ev;
+                            ev.kind = RecordedSectionEvent::ConsoleLog;
+                            ev.logLevel = lvl;
+                            ev.text = line;
+                            out.events.append(std::move(ev));
+                        };
 
-                    RunContext subCtx{optsCopy, workerDb, subCb, MaintenanceSummary(), QString(), sudoAvail};
-                    subCtx.hasCachedUserProcs = true;
-                    subCtx.cachedUserProcs = sharedProcs;
-                    if (!sharedXbpsList.canceled) {
-                        subCtx.hasCachedXbpsList = true;
-                        subCtx.cachedXbpsList = sharedXbpsList;
+                        RunContext subCtx{optsCopy, dbTemplate, subCb, MaintenanceSummary(), QString(), sudoAvail, sudoPathCopy, stdbufPathCopy};
+                        subCtx.hasCachedUserProcs = true;
+                        subCtx.cachedUserProcs = sharedProcs;
+                        if (!sharedXbpsList.canceled) {
+                            subCtx.hasCachedXbpsList = true;
+                            subCtx.cachedXbpsList = sharedXbpsList;
+                        }
+
+                        tasks[idx].fn(subCtx);
+                        out.summary = std::move(subCtx.summary);
                     }
-
-                    tasks[idx].fn(subCtx);
-                    out.summary = std::move(subCtx.summary);
+                } catch (const std::exception &ex) {
+                    RecordedSectionEvent ev;
+                    ev.kind = RecordedSectionEvent::ConsoleLog;
+                    ev.logLevel = MaintenanceLogLevel::Error;
+                    ev.text = QStringLiteral("Diagnostic worker error: %1").arg(QString::fromUtf8(ex.what()));
+                    out.events.append(std::move(ev));
+                } catch (...) {
+                    RecordedSectionEvent ev;
+                    ev.kind = RecordedSectionEvent::ConsoleLog;
+                    ev.logLevel = MaintenanceLogLevel::Error;
+                    ev.text = QStringLiteral("Diagnostic worker encountered an unexpected error.");
+                    out.events.append(std::move(ev));
                 }
 
                 promises[static_cast<size_t>(idx)].set_value(std::move(out));
@@ -6857,7 +7081,21 @@ MaintenanceSummary MaintenanceEngine::run(const MaintenanceOptions &options,
                                           const MaintenanceDatabase &db,
                                           const MaintenanceCallbacks &callbacks)
 {
-    RunContext ctx{options, db, callbacks, MaintenanceSummary(), QString(), false};
+    MaintenanceDatabase detachedDb = db;
+    detachedDb.detachAndPrecompile();
+    RunContext ctx{options,
+                   detachedDb,
+                   callbacks,
+                   MaintenanceSummary(),
+                   QString(),
+                   false,
+                   QStandardPaths::findExecutable(QStringLiteral("sudo")),
+                   QStandardPaths::findExecutable(QStringLiteral("stdbuf"))};
+    if (ctx.isCanceled()) {
+        ctx.summary.canceled = true;
+        ctx.summary.statusKey = QStringLiteral("CANCELLED");
+        return ctx.summary;
+    }
     ctx.summary.detectedProfile = probeHostProfile();
 
     // Determine sudo availability once
@@ -6866,10 +7104,10 @@ MaintenanceSummary MaintenanceEngine::run(const MaintenanceOptions &options,
     } else if (!options.noSudo) {
         if (!options.sudoPassword.isEmpty()) {
             ctx.sudoAvailable = true;
-        } else if (!QStandardPaths::findExecutable(QStringLiteral("sudo")).isEmpty()) {
+        } else if (!ctx.sudoPath.isEmpty()) {
             QProcess probe;
-            probe.start(QStringLiteral("sudo"), {QStringLiteral("-n"), QStringLiteral("true")});
-            ctx.sudoAvailable = probe.waitForFinished(3000) && probe.exitCode() == 0;
+            probe.start(ctx.sudoPath, {QStringLiteral("-n"), QStringLiteral("true")});
+            ctx.sudoAvailable = probe.waitForFinished(3000) && probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0;
         }
     }
 

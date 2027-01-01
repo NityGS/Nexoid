@@ -22,6 +22,7 @@ void XbpsCatalogModel::setPackages(QVector<XbpsPackageEntry> packages)
     beginResetModel();
     m_packages = std::move(packages);
     rebuildProtectedFlags();
+    recomputeNexoidInstalledCount();
 
     // Prune checked names that changed installation status or disappeared from the catalog.
     QSet<QString> availableNames;
@@ -207,9 +208,21 @@ void XbpsCatalogModel::rebuildProtectedFlags()
     }
 }
 
+void XbpsCatalogModel::recomputeNexoidInstalledCount()
+{
+    int count = 0;
+    for (const XbpsPackageEntry &e : m_packages) {
+        if (e.installed && m_nexoidInstalled.contains(e.name)) {
+            ++count;
+        }
+    }
+    m_nexoidInstalledCount = count;
+}
+
 void XbpsCatalogModel::setNexoidInstalledRecords(const QHash<QString, NexoidInstalledRecord> &records)
 {
     m_nexoidInstalled = records;
+    recomputeNexoidInstalledCount();
     if (!m_packages.isEmpty()) {
         emit dataChanged(index(0, ColPackage),
                          index(m_packages.size() - 1, ColStatus),
@@ -225,13 +238,7 @@ QString XbpsCatalogModel::nexoidInstalledAtIso(const QString &name) const
 
 int XbpsCatalogModel::nexoidInstalledCount() const
 {
-    int count = 0;
-    for (const XbpsPackageEntry &e : m_packages) {
-        if (e.installed && m_nexoidInstalled.contains(e.name)) {
-            ++count;
-        }
-    }
-    return count;
+    return m_nexoidInstalledCount;
 }
 
 void XbpsCatalogModel::retranslate()
@@ -473,13 +480,16 @@ Qt::ItemFlags XbpsCatalogModel::flags(const QModelIndex &index) const
         return Qt::NoItemFlags;
     }
     const XbpsPackageEntry &e = m_packages.at(index.row());
+    const bool protectedRow = (index.row() < m_protectedFlags.size())
+        ? (m_protectedFlags.at(index.row()) != 0)
+        : isPackageProtected(e.name);
     Qt::ItemFlags f = Qt::ItemIsEnabled | Qt::ItemIsSelectable;
     if (index.column() == ColPackage) {
         if (!e.installed) {
             if (m_checkedNames.contains(e.name) || !m_autoDepNames.contains(e.name)) {
                 f |= Qt::ItemIsUserCheckable;
             }
-        } else if (!isPackageProtected(e.name)) {
+        } else if (!protectedRow) {
             if (m_removeCheckedNames.contains(e.name) || !m_autoRemoveDepNames.contains(e.name)) {
                 f |= Qt::ItemIsUserCheckable;
             }
@@ -500,7 +510,10 @@ bool XbpsCatalogModel::setData(const QModelIndex &index, const QVariant &value, 
     const bool check = (value.toInt() == Qt::Checked);
 
     if (e.installed) {
-        if (isPackageProtected(e.name)) {
+        const bool protectedRow = (index.row() < m_protectedFlags.size())
+            ? (m_protectedFlags.at(index.row()) != 0)
+            : isPackageProtected(e.name);
+        if (protectedRow) {
             return false;
         }
         if (!m_removeCheckedNames.contains(e.name) && m_autoRemoveDepNames.contains(e.name)) {
